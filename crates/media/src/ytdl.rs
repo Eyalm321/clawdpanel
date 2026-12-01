@@ -1451,8 +1451,8 @@ mod tests {
             // Let's try fetching the segment using different local IP bindings and User-Agents
             let ip_addresses = vec![
                 None, // default
-                Some("2600:8805:1a00:3270::3901"),
-                Some("2600:8805:1a00:3270:d1f:c271:b7ad:fa91"),
+                Some("2001:db8::1"),
+                Some("2001:db8::2"),
             ];
             
             let user_agents = vec![
