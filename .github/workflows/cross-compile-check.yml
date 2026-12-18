@@ -9,6 +9,10 @@ on:
       - master
   workflow_dispatch:
 
+# The job only reads the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
