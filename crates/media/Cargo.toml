@@ -41,6 +41,15 @@ windows = { version = "0.62", features = [
     "Media_Streaming_Adaptive",
 ] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Decoding to WAV shows whether a stream has sound without a sound device.
+windows = { version = "0.62", features = [
+    "Media_Devices",
+    "Media_MediaProperties",
+    "Media_Transcoding",
+    "Storage_Streams",
+] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "test-util"] }
 # Real XML parse for the staticizer acceptance gate (mirrors Go's encoding/xml
