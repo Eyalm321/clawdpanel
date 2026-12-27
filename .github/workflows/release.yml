@@ -165,6 +165,13 @@ jobs:
           export APPIMAGE_EXTRACT_AND_RUN=1
           OUT_DIR=$PWD/dist ./build/linux/build-appimage.sh
 
+      # Before the upload, so a release never gets one that does not start.
+      - name: Start the AppImage
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get install -y xvfb xauth x11-utils
+          xvfb-run -a sh build/tests/test_appimage.sh dist/ClawdPanel-x86_64.AppImage
+
       - name: macOS packaging
         if: matrix.os == 'macos-latest'
         shell: bash
