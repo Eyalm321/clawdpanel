@@ -357,26 +357,35 @@ pub fn resolve_relaunch_path(current: &Path) -> PathBuf {
 /// The PowerShell line that installs with admin rights after the app has quit,
 /// removes the download and starts the app again. If the user refuses the admin
 /// prompt, the old version starts again.
+///
+/// An installed app names its own folder, so with two copies on the PC the one
+/// that runs is updated. NSIS wants `/D=` last and without quotes, also around
+/// spaces.
 #[cfg(target_os = "windows")]
 fn install_script(installer_path: &Path, app_path: &Path) -> String {
+    let args = match app_path.parent() {
+        Some(folder) if folder.join("uninstall.exe").exists() => format!("/S /D={}", folder.display()),
+        _ => "/S".to_string(),
+    };
     format!(
         "Start-Sleep -Seconds 1; \
          Stop-Process -Name 'clawdpanel' -Force -ErrorAction SilentlyContinue; \
-         Start-Process -FilePath {} -ArgumentList '/S' -Verb RunAs -Wait; \
+         Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait; \
          Remove-Item -LiteralPath {} -Recurse -Force -ErrorAction SilentlyContinue; \
          Start-Process -FilePath {}",
-        powershell_quote(installer_path),
-        powershell_quote(installer_path.parent().unwrap_or(installer_path)),
-        powershell_quote(app_path)
+        powershell_quote(&installer_path.to_string_lossy()),
+        powershell_quote(&args),
+        powershell_quote(&installer_path.parent().unwrap_or(installer_path).to_string_lossy()),
+        powershell_quote(&app_path.to_string_lossy())
     )
 }
 
-/// Single-quotes a path for PowerShell, which also ends such a text at a
+/// Single-quotes a text for PowerShell, which also ends such a text at a
 /// typographic single quote. Doubling the quote keeps it part of the text.
 #[cfg(target_os = "windows")]
-fn powershell_quote(p: &Path) -> String {
+fn powershell_quote(text: &str) -> String {
     let mut quoted = String::from("'");
-    for c in p.to_string_lossy().chars() {
+    for c in text.chars() {
         if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
             quoted.push(c);
         }
@@ -715,11 +724,25 @@ mod tests {
             eprintln!("skipped: needs CI, where no admin prompt comes up");
             return;
         }
+        // A copy without an uninstaller beside it was not installed: no /D= there.
+        install_line_case(false);
+        install_line_case(true);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn install_line_case(has_uninstaller: bool) {
         let base = tempfile::Builder::new().prefix("it's $home \u{2019}x ").tempdir().unwrap();
         let download = base.path().join("download");
         std::fs::create_dir(&download).unwrap();
         let installer = download.join("setup.cmd");
-        std::fs::write(&installer, "@echo %1>\"%~dp0..\\installed.txt\"\r\n").unwrap();
+        std::fs::write(
+            &installer,
+            "@chcp 65001 >nul\r\n@>\"%~dp0..\\installed.txt\" echo %*\r\n",
+        )
+        .unwrap();
+        if has_uninstaller {
+            std::fs::write(base.path().join("uninstall.exe"), "").unwrap();
+        }
         let app = base.path().join("app.cmd");
         std::fs::write(
             &app,
@@ -737,7 +760,12 @@ mod tests {
         }
         assert!(started.exists(), "the app was not started after the installer");
         let args = std::fs::read_to_string(base.path().join("installed.txt")).unwrap();
-        assert_eq!(args.trim(), "/S");
+        let expected = if has_uninstaller {
+            format!("/S /D={}", base.path().display())
+        } else {
+            "/S".to_string()
+        };
+        assert_eq!(args.trim(), expected);
         assert!(!download.exists(), "the download was not removed");
     }
 

@@ -75,12 +75,24 @@ OutFile "..\..\..\bin\${INFO_PROJECTNAME}-${ARCH}-installer.exe" # Name of the i
 InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}" # Flatten: avoid the doubled "ClawdPanel\Claude Panel" nesting from defaulting to COMPANY\PRODUCT.
 ShowInstDetails show # This will always show the installation details.
 
+# Sets or removes Claude Code's status line, which captures the live usage.
+# The script runs from the installer's own temporary folder and PowerShell by its
+# full path, so nothing in the install folder or the PATH takes their place.
+# It runs as the installing user, so $env:USERPROFILE is that user's folder.
+!macro configureStatusline MODE
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\configure-statusline.ps1" "configure-statusline.ps1"
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\configure-statusline.ps1" ${MODE}'
+!macroend
+
 Function .onInit
    !insertmacro wails.checkArchitecture
 
    # An update goes to the folder of the installed version, unless /D= names one.
    # Not by InstallDirRegKey: that reads the 32-bit registry view, and the
    # uninstall key is in the 64-bit one.
+   # A /D= that names the default folder looks the same as none, so there the
+   # folder of the installed version wins.
    ${If} $INSTDIR == "$PROGRAMFILES64\${INFO_COMPANYNAME}"
       ReadRegStr $0 HKLM64 "${UNINST_KEY}" "DisplayIcon" # The program's full path.
       ${If} $0 != ""
@@ -99,8 +111,8 @@ Section
 
     !insertmacro wails.files
 
-    # Statusline configuration script (kept alongside the .exe for use on uninstall too)
-    File "configure-statusline.ps1"
+    # Older versions kept the status line script beside the program.
+    Delete "$INSTDIR\configure-statusline.ps1"
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
@@ -108,9 +120,7 @@ Section
     !insertmacro wails.associateFiles
     !insertmacro wails.associateCustomProtocols
 
-    # Auto-configure Claude Code's statusline so live usage capture works out of the box.
-    # Runs as the installing user so $env:USERPROFILE resolves correctly.
-    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\configure-statusline.ps1" install'
+    !insertmacro configureStatusline install
 
     !insertmacro wails.writeUninstaller
 SectionEnd
@@ -118,15 +128,12 @@ SectionEnd
 Section "uninstall"
     !insertmacro wails.setShellContext
 
-    # Undo the statusline configuration before deleting the script.
-    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\configure-statusline.ps1" uninstall'
+    !insertmacro configureStatusline uninstall
 
     # "Start on login" in the tray menu writes this value; it would point to a missing file.
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ClawdPanel"
 
     RMDir /r "$AppData\${PRODUCT_EXECUTABLE}" # Remove the WebView2 DataPath
-
-    RMDir /r $INSTDIR
 
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
@@ -134,5 +141,9 @@ Section "uninstall"
     !insertmacro wails.unassociateFiles
     !insertmacro wails.unassociateCustomProtocols
 
+    # Only what the installer put there: the user may have chosen a folder that
+    # holds other files. RMDir without /r removes the folder only when it is empty.
+    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}"
     !insertmacro wails.deleteUninstaller
+    RMDir "$INSTDIR"
 SectionEnd
