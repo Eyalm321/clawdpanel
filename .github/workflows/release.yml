@@ -6,8 +6,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+# Only the release job may write to the repository.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -46,17 +47,27 @@ jobs:
 
       - name: Install Windows NSIS
         if: matrix.os == 'windows-latest'
-        run: choco install nsis -y
+        shell: bash
+        env:
+          NSIS_VERSION: '3.13'
+          NSIS_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
+        run: |
+          curl -sSfL --retry 5 --retry-all-errors -o nsis.zip \
+            "https://downloads.sourceforge.net/project/nsis/NSIS%203/$NSIS_VERSION/nsis-$NSIS_VERSION.zip"
+          echo "$NSIS_SHA256  nsis.zip" | sha256sum --check --strict
+          7z x -bso0 -bsp0 -o"$RUNNER_TEMP" nsis.zip
+          rm nsis.zip
+          echo "MAKENSIS=$(cygpath -u "$RUNNER_TEMP")/nsis-$NSIS_VERSION/makensis.exe" >> "$GITHUB_ENV"
 
       - name: Install Linux build deps
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           # Slint + winit (X11) + femtovg build/runtime stack, GStreamer for the
-          # media slice, and wget/file for appimagetool. Also GTK3 and appindicator
+          # media slice, and file for appimagetool. Also GTK3 and appindicator
           # dependencies for the tray icon.
           sudo apt-get install -y \
-            pkg-config wget file \
+            pkg-config file \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libfontconfig1-dev libgl1-mesa-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb1-dev \
@@ -68,12 +79,13 @@ jobs:
         id: version
         shell: bash
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          # The ref comes from the runner's own variables, not from expressions.
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
             echo "semver=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=dev-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-            echo "semver=0.0.0-dev.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+            echo "version=dev-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "semver=0.0.0-dev.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build Linux release binary
@@ -107,9 +119,15 @@ jobs:
 
       - name: Install nfpm
         if: matrix.os == 'ubuntu-latest'
+        env:
+          NFPM_VERSION: '2.41.0'
+          NFPM_SHA256: 2fec509cc508fd7688b03f1426747725e93e024ff3c94a7f02022a50ddaa6c04
         run: |
-          curl -sSfL https://github.com/goreleaser/nfpm/releases/download/v2.41.0/nfpm_2.41.0_Linux_x86_64.tar.gz \
-            | sudo tar -xz -C /usr/local/bin nfpm
+          curl -sSfL --retry 5 -o nfpm.tar.gz \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "$NFPM_SHA256  nfpm.tar.gz" | sha256sum --check --strict
+          sudo tar -xzf nfpm.tar.gz -C /usr/local/bin nfpm
+          rm nfpm.tar.gz
 
       - name: Build .deb and .rpm
         if: matrix.os == 'ubuntu-latest'
@@ -125,10 +143,23 @@ jobs:
 
       - name: Build AppImage
         if: matrix.os == 'ubuntu-latest'
+        env:
+          APPIMAGETOOL_VERSION: '1.9.1'
+          APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+          # The runtime is the start of the AppImage people run. Without a file
+          # given, appimagetool downloads whatever the newest one is.
+          RUNTIME_VERSION: '20251108'
+          RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
         run: |
-          wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x appimagetool-x86_64.AppImage
-          sudo mv appimagetool-x86_64.AppImage /usr/local/bin/appimagetool
+          curl -sSfL --retry 5 -o appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-x86_64.AppImage"
+          curl -sSfL --retry 5 -o "$RUNNER_TEMP/appimage-runtime" \
+            "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_VERSION/runtime-x86_64"
+          echo "$APPIMAGETOOL_SHA256  appimagetool" | sha256sum --check --strict
+          echo "$RUNTIME_SHA256  $RUNNER_TEMP/appimage-runtime" | sha256sum --check --strict
+          sudo install -m 755 appimagetool /usr/local/bin/appimagetool
+          rm appimagetool
+          export APPIMAGE_RUNTIME_FILE="$RUNNER_TEMP/appimage-runtime"
           chmod +x build/linux/build-appimage.sh build/linux/AppRun
           # appimagetool inside Docker / CI needs the FUSE workaround:
           export APPIMAGE_EXTRACT_AND_RUN=1
@@ -169,7 +200,7 @@ jobs:
           mkdir -p bin
           mkdir -p dist
           # The installer's version takes numbers only, so "-dev.12" is cut off.
-          "/c/Program Files (x86)/NSIS/makensis.exe" \
+          "$MAKENSIS" \
             -DARG_WAILS_AMD64_BINARY="..\\..\\..\\target\\release\\clawdpanel.exe" \
             -DINFO_PROJECTNAME="clawdpanel" \
             -DINFO_COMPANYNAME="ClawdPanel" \
@@ -194,6 +225,8 @@ jobs:
     needs: build
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
