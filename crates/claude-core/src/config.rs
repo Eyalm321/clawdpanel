@@ -80,8 +80,8 @@ pub fn defaults() -> Config {
         app_bar_mode: true,
         pinned: true,
         stations: vec![
-            live("CLAUDE FM", "YmQ7jRgf4f0"),
-            live("LOFI GIRL", "X4VbdwhkE10"),
+            live("CLAUDE FM", "tRsQsTMvPNg"),
+            live("LOFI GIRL", "rFZHOHl-L8A"),
             live("SYNTHWAVE", "4xDzrJKXOOY"),
             live("JAZZ", "A8jDx9TLMQc"),
         ],

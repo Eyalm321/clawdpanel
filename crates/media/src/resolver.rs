@@ -29,4 +29,10 @@ pub trait PlaylistExpander: Send + Sync {
         force_refresh: bool,
         cancel: CancellationToken,
     ) -> Result<Vec<String>>;
+
+    /// The id to play for a saved video id: another one if it is a live stream that
+    /// is known to have moved, else the same.
+    async fn current_id(&self, video_id: &str) -> String {
+        video_id.to_string()
+    }
 }

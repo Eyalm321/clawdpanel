@@ -238,7 +238,7 @@ impl StationPlayer {
                     if actual.id.is_empty() {
                         Vec::new()
                     } else {
-                        vec![actual.id.clone()]
+                        vec![self.resolver.current_id(&actual.id).await]
                     }
                 }
             };
@@ -541,6 +541,23 @@ mod tests {
         }
     }
 
+    /// Knows one live stream that moved, from "old" to "new".
+    struct MovedStream;
+    #[async_trait]
+    impl PlaylistExpander for MovedStream {
+        async fn expand_playlist(
+            &self,
+            _id: &str,
+            _force: bool,
+            _cancel: CancellationToken,
+        ) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn current_id(&self, id: &str) -> String {
+            if id == "old" { "new".into() } else { id.into() }
+        }
+    }
+
     /// Blocks until released, cancelled, or a 2s fallback (Go `blockingExpander`).
     struct BlockingExpander {
         release: Mutex<Option<stdmpsc::Receiver<()>>>,
@@ -650,6 +667,18 @@ mod tests {
         assert_eq!(fc.next_played(), "a");
         wait_queue_len(&s, 4);
         assert_eq!(s.state.lock().queue, vec!["a", "p1", "p2", "b"]);
+    }
+
+    #[test]
+    fn a_stream_that_moved_plays_under_its_new_id() {
+        let r = rt();
+        let fc = FakeController::new();
+        let s = StationPlayer::new(fc.clone(), Arc::new(MovedStream), noop_emit(), r.handle().clone());
+        s.set_stations(vec![station("S", vec![vid("old"), vid("b")], false)]);
+        s.play(0).unwrap();
+        assert_eq!(fc.next_played(), "new");
+        wait_queue_len(&s, 2);
+        assert_eq!(s.state.lock().queue, vec!["new", "b"]);
     }
 
     #[test]
