@@ -98,6 +98,7 @@ class Steps:
         self.assertEqual(ours["type"], "command")
         for before in (b"", json.dumps(OTHER_KEYS, ensure_ascii=False).encode()):
             after, _ = self.step("install", before)
+            self.assertFalse(after.startswith(b"\xef\xbb\xbf"), "a byte order mark was added")
             self.assertEqual(json.loads(after), {**json.loads(before or b"{}"), "statusLine": ours})
 
     def test_install_leaves_the_users_own(self):

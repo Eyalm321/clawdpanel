@@ -29,7 +29,9 @@ $SettingsPath = Join-Path $ClaudeDir 'settings.json'
 $settings = [pscustomobject]@{}
 if (Test-Path -LiteralPath $SettingsPath) {
     try {
-        $raw = Get-Content -Raw -LiteralPath $SettingsPath
+        # Not Get-Content: Windows PowerShell reads a file without a BOM in the
+        # system's code page, and the file is UTF-8.
+        $raw = [System.IO.File]::ReadAllText($SettingsPath)
         if (-not [string]::IsNullOrWhiteSpace($raw)) {
             $settings = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
         }
@@ -80,6 +82,7 @@ if (-not (Test-Path -LiteralPath $ClaudeDir)) {
 $json = $bag | ConvertTo-Json -Depth 32
 
 $tmp = "$SettingsPath.tmp"
-Set-Content -LiteralPath $tmp -Value $json -Encoding UTF8
+# Without a BOM, which Set-Content would add in Windows PowerShell.
+[System.IO.File]::WriteAllText($tmp, $json + "`n", (New-Object System.Text.UTF8Encoding $false))
 Move-Item -Force -LiteralPath $tmp -Destination $SettingsPath
 Write-Output "ClawdPanel: statusline $Mode complete ($SettingsPath)"
