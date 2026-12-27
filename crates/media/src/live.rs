@@ -13,6 +13,7 @@ use reqwest::Url;
 use roxmltree::{Document, Node};
 
 use crate::error::{Error, Result};
+use crate::limit::{self, MAX_ANSWER};
 
 /// Samples in one AAC-LC frame.
 pub const SAMPLES_PER_FRAME: u64 = 1024;
@@ -73,7 +74,8 @@ impl LiveReader {
 async fn load(client: &reqwest::Client, url: Url) -> Result<Bytes> {
     let failed = |e: reqwest::Error| Error::new(format!("live stream: {}", e.without_url()));
     let answer = client.get(url).send().await.map_err(failed)?;
-    answer.error_for_status().map_err(failed)?.bytes().await.map_err(failed)
+    let answer = answer.error_for_status().map_err(failed)?;
+    limit::body(answer, MAX_ANSWER).await.map_err(|e| Error::new(format!("live stream: {e}")))
 }
 
 /// What a manifest says about its best AAC track.
@@ -119,7 +121,13 @@ pub fn read_manifest(xml: &str, at: &Url) -> Result<Window> {
         .filter(|n| n.has_tag_name_local("SegmentURL"))
         .map(|n| {
             let media = n.attribute("media").ok_or_else(|| wrong("a segment has no address"))?;
-            base.join(media).map_err(|e| wrong(&format!("segment address: {e}")))
+            let url = base.join(media).map_err(|e| wrong(&format!("segment address: {e}")))?;
+            // Our own proxy speaks plain http. No other service on this PC is asked.
+            if url.scheme() == "https" || url.origin() == at.origin() {
+                Ok(url)
+            } else {
+                Err(wrong("a segment is neither at our proxy nor behind https"))
+            }
         })
         .collect::<Result<Vec<Url>>>()?;
     if segments.is_empty() {
@@ -162,6 +170,8 @@ impl Cutter {
 
     pub fn frames(&mut self, segment: &Bytes) -> Result<Vec<Bytes>> {
         let mut frames = Vec::new();
+        // Tables that name the same bytes again and again would fill the memory.
+        let mut left = segment.len();
         for part in boxes(segment, 0..segment.len())? {
             match &part.kind {
                 b"moov" => {
@@ -176,7 +186,7 @@ impl Cutter {
                         self.track.ok_or_else(|| Error::new("live segment: no header"))?;
                     for traf in boxes(segment, part.body)?.into_iter().filter(|b| &b.kind == b"traf")
                     {
-                        cut(segment, part.start, traf.body, &track, &mut frames)?;
+                        cut(segment, part.start, traf.body, &track, &mut left, &mut frames)?;
                     }
                 }
                 _ => {}
@@ -313,12 +323,14 @@ fn descriptor(data: &[u8], at: usize, tag: u64) -> Result<usize> {
     Err(cut_short())
 }
 
-/// Adds the frames that one `traf` box describes.
+/// Adds the frames that one `traf` box describes. `left` is how many bytes of sound
+/// the segment can still hold.
 fn cut(
     segment: &Bytes,
     moof: usize,
     traf: Range<usize>,
     track: &Track,
+    left: &mut usize,
     frames: &mut Vec<Bytes>,
 ) -> Result<()> {
     let parts = boxes(segment, traf)?;
@@ -363,6 +375,9 @@ fn cut(
                 .checked_add(size as usize)
                 .filter(|end| *end > at && *end <= segment.len())
                 .ok_or_else(cut_short)?;
+            *left = left
+                .checked_sub(end - at)
+                .ok_or_else(|| Error::new("live segment: more sound than bytes"))?;
             frames.push(segment.slice(at..end));
             at = end;
         }
@@ -421,6 +436,22 @@ mod tests {
     }
 
     #[test]
+    fn segments_come_from_our_proxy_or_by_https() {
+        let segment = |address: &str| {
+            let xml = manifest(&format!(
+                r#"<Representation codecs="mp4a.40.2"><SegmentList><SegmentURL media="{address}"/></SegmentList></Representation>"#
+            ));
+            read_manifest(&xml, &place()).map(|w| w.segments[0].to_string())
+        };
+        for good in ["https://b.example/1", "http://127.0.0.1:1234/1"] {
+            assert_eq!(segment(good).unwrap(), good);
+        }
+        for bad in ["http://127.0.0.1:1235/1", "http://localhost:1234/1", "http://b.example/1", "file:///etc/hosts"] {
+            assert!(segment(bad).unwrap_err().0.contains("neither"), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_manifest_without_a_usable_track_is_an_error() {
         let list = r#"<SegmentList><SegmentURL media="1"/></SegmentList>"#;
         let good = format!(r#"<Representation codecs="mp4a.40.2">{list}</Representation>"#);
@@ -464,6 +495,25 @@ mod tests {
         let mut cutter = Cutter::default();
         cutter.frames(&tone(1)).unwrap();
         assert_eq!(cutter.frames(&bare).unwrap(), Cutter::default().frames(&segment).unwrap());
+    }
+
+    #[test]
+    fn the_same_bytes_again_and_again_are_an_error() {
+        // The segment's own moof box ten times over: each one points at sound data that
+        // lies as far behind it as in the real one.
+        let segment = tone(6);
+        let parts = boxes(&segment, 0..segment.len()).unwrap();
+        let moof = parts.iter().find(|b| &b.kind == b"moof").unwrap();
+        let mut many = segment[..moof.start].to_vec();
+        for _ in 0..10 {
+            many.extend_from_slice(&segment[moof.start..moof.body.end]);
+        }
+        let sound = segment.len() - moof.body.end;
+        many.extend_from_slice(&(sound as u32 + 8).to_be_bytes());
+        many.extend_from_slice(b"free");
+        many.extend_from_slice(&segment[moof.body.end..]);
+        let error = Cutter::default().frames(&many.into()).unwrap_err().0;
+        assert!(error.contains("more sound than bytes"), "{error}");
     }
 
     #[test]

@@ -37,6 +37,7 @@ use crate::channel::{self, KnownStream};
 use crate::error::{Error, Result};
 use crate::event::ResolvedTrack;
 use crate::format::{pick_audio_index, FormatLike};
+use crate::limit::{self, MAX_ANSWER};
 use crate::proxy::{download_into, ByteCacheMap, VideoCache};
 use crate::resolver::{PlaylistExpander, StreamResolver};
 use crate::staticize::staticize_live_mpd;
@@ -439,7 +440,7 @@ impl YtdlResolver {
         if resp.status() != StatusCode::OK {
             return None;
         }
-        resp.bytes().await.ok().map(|b| b.to_vec())
+        limit::body(resp, MAX_ANSWER).await.ok().map(|b| b.to_vec())
     }
 
     /// Re-resolves a live stream's upstream DASH URL (expiry recovery).
@@ -547,11 +548,15 @@ impl PlaylistExpander for YtdlResolver {
 }
 
 impl YtdlResolver {
-    async fn find_on_channel(&self, stream: &KnownStream) -> reqwest::Result<Option<String>> {
-        // Without the cookie, YouTube asks for consent first in some countries.
+    async fn find_on_channel(&self, stream: &KnownStream) -> Result<Option<String>> {
+        // In some countries YouTube shows a consent page instead, until this cookie
+        // answers it. The value means "accept all"; the bar sends it with this one
+        // request and keeps no cookie from the answer.
         let request = self.http.get(stream.page()).header(header::COOKIE, "SOCS=CAI");
-        let page = request.send().await?.error_for_status()?.text().await?;
-        Ok(stream.find(&page))
+        let answer = request.send().await.and_then(|a| a.error_for_status());
+        let answer = answer.map_err(|e| Error::new(e.to_string()))?;
+        let page = limit::body(answer, MAX_ANSWER).await?;
+        Ok(stream.find(&String::from_utf8_lossy(&page)))
     }
 }
 
@@ -1310,7 +1315,7 @@ impl YtdlResolver {
                             return Err(format!("upstream returned error status: {}", status));
                         }
 
-                        match upstream.bytes().await {
+                        match limit::body(upstream, MAX_ANSWER).await {
                             Ok(b) => break b,
                             Err(e) => {
                                 println!("[ProxySegment] upstream bytes read error: {}", e);

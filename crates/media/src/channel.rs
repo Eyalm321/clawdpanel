@@ -70,13 +70,18 @@ fn live_videos(page: &str) -> Vec<(String, String)> {
             if let (Some(id), Some(title)) =
                 (video["contentId"].as_str(), title.and_then(Value::as_str))
             {
-                if is_live(video) {
+                if is_video_id(id) && is_live(video) {
                     found.push((id.to_string(), title.to_string()));
                 }
             }
         });
     }
     found
+}
+
+/// Whether this has the form of a video id. It becomes part of an address later.
+fn is_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Whether the picture of a video carries the red "live" badge.
@@ -148,6 +153,16 @@ mod tests {
     #[test]
     fn an_id_that_is_still_live_stays() {
         assert_eq!(known("A8jDx9TLMQc").unwrap().find(&page(LOFI_GIRL)).as_deref(), Some("A8jDx9TLMQc"));
+    }
+
+    #[test]
+    fn only_a_real_id_is_taken() {
+        let stream = known("YmQ7jRgf4f0").unwrap();
+        let find = |id: &str| stream.find(&page(&[(id, "Claude FM", "LIVE")]));
+        assert_eq!(find("aB3-_678901").as_deref(), Some("aB3-_678901"));
+        for bad in ["", "short", "twelve_chars", "a&b=c/../12", "ééééé1"] {
+            assert_eq!(find(bad), None, "{bad}");
+        }
     }
 
     #[test]

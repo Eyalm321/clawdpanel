@@ -193,6 +193,14 @@ fn staticize_live_mpd_windowed(body: &str, window_ms: i64, drop_trailing: usize)
     Ok(out)
 }
 
+/// The oldest segments that a stream still serves are not listed: they would be gone by
+/// the time the player asks for them.
+const REWIND_MARGIN_SEGS: i64 = 3;
+
+/// The longest ending of a segment address that is copied to the older ones. Real ones
+/// have about 20 characters.
+const MAX_ADDRESS_ENDING: usize = 2000;
+
 /// Lists older segments too, until `out` covers the window and the held back edge.
 /// Some streams list only their last few seconds, which would play as a few seconds
 /// between two reloads, but still serve all of `timeShiftBufferDepth`. That is the bound,
@@ -206,7 +214,9 @@ fn list_older_segments(body: &str, out: String, window_ms: i64, drop_trailing: u
         .replace_all(&out, |caps: &Captures| {
             let mut block = caps[0].to_string();
             if let Some(first) = RE_S_ENTRY.find(&block) {
-                let (at, older) = (first.start(), first.as_str().repeat(add.count as usize));
+                // Not a copy of the first one, whose other attributes are its own.
+                let older = format!(r#"<S d="{}"/>"#, add.seg_ms).repeat(add.count as usize);
+                let at = first.start();
                 block.insert_str(at, &older);
             }
             if let Some(first) = RE_SEG_URL.find(&block) {
@@ -248,13 +258,15 @@ fn older_segments(body: &str, out: &str, window_ms: i64, drop_trailing: usize) -
     for block in RE_SEG_LIST_BLOCK.find_iter(out) {
         let urls = RE_SEG_URL.find_iter(block.as_str());
         for (url, seq) in urls.zip(first..) {
-            if RE_SEG_MEDIA.captures(url.as_str())?[1].parse::<i64>().ok()? != seq {
+            let media = RE_SEG_MEDIA.captures(url.as_str())?;
+            let ending = media.get(2).map_or(0, |m| m.len());
+            if media[1].parse::<i64>().ok()? != seq || ending > MAX_ADDRESS_ENDING {
                 return None;
             }
         }
     }
 
-    let want = (window_ms / seg_ms + drop_trailing as i64).min(rewind_ms / seg_ms);
+    let want = (window_ms / seg_ms + drop_trailing as i64).min(rewind_ms / seg_ms - REWIND_MARGIN_SEGS);
     // A stream that began a moment ago has nothing before segment 0.
     let count = (want - durations.len() as i64).min(first).min(offset / seg_ms);
     (count > 0).then_some(OlderSegments { first, count, seg_ms })
@@ -416,14 +428,24 @@ mod tests {
     #[test]
     fn a_short_list_is_filled_no_further_than_the_stream_serves() {
         let out = staticize_live_mpd_window(&short_list(26), 60 * 1000).expect("staticize");
-        let want: Vec<i64> = (4990..4998).collect();
+        // 26 s are 13 segments, back to 4990, and the 3 oldest are left out.
+        let want: Vec<i64> = (4993..4998).collect();
         assert_eq!(listed(&out), [want.clone(), want]);
-        assert!(out.contains(r#"startNumber="4990""#));
+        assert!(out.contains(r#"startNumber="4993""#));
 
         // A stream that began a moment ago: segment 0 is the oldest.
         let young = short_list(7200).replace("sq/500", "sq/").replace(r#"startNumber="5000""#, r#"startNumber="0""#);
         let out = staticize_live_mpd_window(&young, 60 * 1000).expect("staticize");
         assert_eq!(listed(&out)[0], [0, 1, 2]);
+    }
+
+    #[test]
+    fn older_segments_do_not_take_over_the_attributes_of_the_first() {
+        let mpd = short_list(7200).replacen(r#"<S d="2000"/>"#, r#"<S t="9" d="2000" yt:cuepoint="x"/>"#, 1);
+        let out = staticize_live_mpd_windowed(&mpd, 20 * 1000, 0).expect("staticize");
+        assert_eq!(listed(&out)[0], (4993..5003).collect::<Vec<i64>>());
+        assert_eq!(out.matches("cuepoint").count(), 1);
+        assert_eq!(out.matches(r#"t="9""#).count(), 1);
     }
 
     #[test]
@@ -442,6 +464,8 @@ mod tests {
         same(short_list(7200).replacen(r#"<S d="2000"/>"#, r#"<S d="1900"/>"#, 1));
         same(short_list(7200).replace("sq/5001/lmt/8", "sq/6001/lmt/8"));
         same(short_list(7200).replace("sq/", "part/"));
+        // An ending too long to be copied for every segment.
+        same(short_list(7200).replace("/lmt/8", &format!("/lmt/{}", "8".repeat(2000))));
     }
 
     #[test]
