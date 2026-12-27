@@ -24,6 +24,17 @@ pub struct ReleaseAsset {
     pub name: String,
     #[serde(rename = "browser_download_url")]
     pub browser_download_url: String,
+    /// GitHub's checksum of the file, `sha256:<hex>`.
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
+impl ReleaseAsset {
+    /// The file's SHA-256 in lower-case hex, when the release gives a valid one.
+    fn sha256(&self) -> Option<String> {
+        let hex = self.digest.as_deref()?.strip_prefix("sha256:")?;
+        (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
+    }
 }
 
 /// The check outcome handed to the update window (Go `UpdateCheckResult`). On
@@ -36,7 +47,10 @@ pub struct UpdateCheckResult {
     pub update_available: bool,
     pub url: String,
     pub changelog: String,
+    /// Set only together with `download_sha256`; empty means the update window
+    /// opens the releases page.
     pub download_url: String,
+    pub download_sha256: String,
     pub error: String,
 }
 
@@ -134,19 +148,14 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
 
 /// Linux asset pick keyed on the install flavor (Go `selectUpdateAssetFor`).
 /// Pure + testable; `select_update_asset` supplies the live flavor.
-pub fn select_update_asset_for(flavor: &str, assets: &[ReleaseAsset]) -> String {
+pub fn select_update_asset_for<'a>(flavor: &str, assets: &'a [ReleaseAsset]) -> Option<&'a ReleaseAsset> {
     let suffix = match flavor {
         "appimage" => ".appimage",
         "rpm" => ".rpm",
         "deb" => ".deb",
-        _ => return String::new(),
+        _ => return None,
     };
-    for a in assets {
-        if a.name.to_lowercase().ends_with(suffix) {
-            return a.browser_download_url.clone();
-        }
-    }
-    String::new()
+    assets.iter().find(|a| a.name.to_lowercase().ends_with(suffix))
 }
 
 // ── Linux install flavors (port of updater_linux.go) ─────────────────────────
@@ -187,7 +196,7 @@ fn command_succeeds(cmd: &str, args: &[&str]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub fn select_update_asset(assets: &[ReleaseAsset]) -> String {
+pub fn select_update_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     let flavor = install_flavor();
     if flavor.is_empty() {
         select_update_asset_for("appimage", assets)
@@ -240,8 +249,17 @@ fn update_app_image(installer_path: &Path, app_image_path: &Path) -> Result<(), 
         let _ = std::fs::remove_file(&new_path);
         format!("replace AppImage: {e}")
     })?;
-    let _ = std::fs::remove_file(installer_path);
+    remove_download(installer_path);
     spawn_detached(&format!("sleep 1; exec {}", shell_quote(app_image_path)))
+}
+
+/// Removes the installer and the folder it was downloaded into.
+#[cfg(target_os = "linux")]
+fn remove_download(installer_path: &Path) {
+    let _ = std::fs::remove_file(installer_path);
+    if let Some(dir) = installer_path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -257,8 +275,9 @@ fn set_executable(p: &Path) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn spawn_package_install(install_cmd: &str, installer_path: &Path, app_path: &Path) -> Result<(), String> {
     let installer = shell_quote(installer_path);
+    let dir = shell_quote(installer_path.parent().unwrap_or(installer_path));
     let script = format!(
-        "sleep 1; {install_cmd} {installer}; rm -f {installer}; exec {}",
+        "sleep 1; {install_cmd} {installer}; rm -f {installer}; rmdir {dir}; exec {}",
         shell_quote(app_path)
     );
     spawn_detached(&script)
@@ -294,21 +313,14 @@ fn shell_quote(p: &Path) -> String {
 // ── Windows / macOS flavor stubs (S10 / S11) ─────────────────────────────────
 
 #[cfg(target_os = "windows")]
-pub fn select_update_asset(assets: &[ReleaseAsset]) -> String {
+pub fn select_update_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     // Windows NSIS installer (Go updater_windows.go); full silent `/S` install
     // lands with S10.
-    for a in assets {
-        let n = a.name.to_lowercase();
-        if n.contains("windows") && n.ends_with(".exe") {
-            return a.browser_download_url.clone();
-        }
-    }
-    for a in assets {
-        if a.name.to_lowercase().ends_with(".exe") {
-            return a.browser_download_url.clone();
-        }
-    }
-    String::new()
+    let is_exe = |a: &&ReleaseAsset| a.name.to_lowercase().ends_with(".exe");
+    assets
+        .iter()
+        .find(|a| is_exe(a) && a.name.to_lowercase().contains("windows"))
+        .or_else(|| assets.iter().find(is_exe))
 }
 
 #[cfg(target_os = "windows")]
@@ -342,19 +354,45 @@ pub fn resolve_relaunch_path(current: &Path) -> PathBuf {
     current.to_path_buf()
 }
 
+/// The PowerShell line that installs with admin rights after the app has quit,
+/// removes the download and starts the app again. If the user refuses the admin
+/// prompt, the old version starts again.
+#[cfg(target_os = "windows")]
+fn install_script(installer_path: &Path, app_path: &Path) -> String {
+    format!(
+        "Start-Sleep -Seconds 1; \
+         Stop-Process -Name 'clawdpanel' -Force -ErrorAction SilentlyContinue; \
+         Start-Process -FilePath {} -ArgumentList '/S' -Verb RunAs -Wait; \
+         Remove-Item -LiteralPath {} -Recurse -Force -ErrorAction SilentlyContinue; \
+         Start-Process -FilePath {}",
+        powershell_quote(installer_path),
+        powershell_quote(installer_path.parent().unwrap_or(installer_path)),
+        powershell_quote(app_path)
+    )
+}
+
+/// Single-quotes a path for PowerShell, which also ends such a text at a
+/// typographic single quote. Doubling the quote keeps it part of the text.
+#[cfg(target_os = "windows")]
+fn powershell_quote(p: &Path) -> String {
+    let mut quoted = String::from("'");
+    for c in p.to_string_lossy().chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
 #[cfg(target_os = "windows")]
 pub fn run_silent_installer(installer_path: &Path, app_path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    let ps_command = format!(
-        r#"Start-Sleep -Seconds 1; Stop-Process -Name "ClawdPanel", "clawdpanel" -Force -ErrorAction SilentlyContinue; Start-Process -FilePath "{}" -ArgumentList "/S" -Verb RunAs -Wait; Start-Process -FilePath "{}"#,
-        installer_path.to_string_lossy(),
-        app_path.to_string_lossy()
-    );
-
     let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", &ps_command]);
+    cmd.args(["-NoProfile", "-Command", &install_script(installer_path, app_path)]);
 
     // 0x08000000 = CREATE_NO_WINDOW
     cmd.creation_flags(0x08000000);
@@ -365,10 +403,10 @@ pub fn run_silent_installer(installer_path: &Path, app_path: &Path) -> Result<()
 }
 
 #[cfg(target_os = "macos")]
-pub fn select_update_asset(_assets: &[ReleaseAsset]) -> String {
+pub fn select_update_asset(_assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     // macOS: no silent .pkg install yet (needs admin elevation), so the update
     // window offers the releases page. Port of updater_darwin.go.
-    String::new()
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -440,17 +478,45 @@ pub async fn check_for_updates(current: &str) -> UpdateCheckResult {
     };
 
     res.changelog = payload.body;
-    res.download_url = select_update_asset(&payload.assets);
+    if let Some((asset, sha256)) = select_update_asset(&payload.assets).and_then(|a| Some((a, a.sha256()?))) {
+        res.download_url = asset.browser_download_url.clone();
+        res.download_sha256 = sha256;
+    }
     res.latest = trim_version(&payload.tag_name);
     res.update_available = is_newer_version(&res.latest, &res.current);
     res
 }
 
-/// Streams the installer to a temp file (pushing percent + downloaded/total MB to
-/// `on_progress`, replacing Go's `update:progress` event), then runs the detached
-/// installer + relaunch and exits the process. Returns only on failure; on
-/// success it never returns (`std::process::exit(0)`). Port of `InstallUpdate`.
-pub async fn install_update<F>(download_url: &str, mut on_progress: F) -> Result<(), String>
+/// Downloads the installer, then runs the detached installer + relaunch and exits
+/// the process. Returns only on failure; on success it never returns
+/// (`std::process::exit(0)`). Port of `InstallUpdate`.
+pub async fn install_update<F>(download_url: &str, sha256: &str, on_progress: F) -> Result<(), String>
+where
+    F: FnMut(f64, f64, f64),
+{
+    let (dir, installer) = download_installer(download_url, sha256, on_progress).await?;
+
+    let app_path = std::env::current_exe().map_err(|e| format!("failed to get executable path: {e}"))?;
+    let app_path = resolve_relaunch_path(&app_path);
+
+    run_silent_installer(&installer, &app_path).map_err(|e| format!("failed to run silent installer: {e}"))?;
+    // The detached installer still needs the folder, and removes it.
+    let _ = dir.keep();
+
+    #[cfg(windows)]
+    crate::release_app_bar();
+    std::process::exit(0);
+}
+
+/// Streams the installer into a new folder of its own (pushing percent +
+/// downloaded/total MB to `on_progress`, replacing Go's `update:progress` event)
+/// and returns it once its SHA-256 is the release's. On a failure the folder is
+/// removed again.
+async fn download_installer<F>(
+    download_url: &str,
+    sha256: &str,
+    mut on_progress: F,
+) -> Result<(tempfile::TempDir, PathBuf), String>
 where
     F: FnMut(f64, f64, f64),
 {
@@ -462,7 +528,11 @@ where
     if asset_name.is_empty() || asset_name == "." {
         return Err("cannot derive installer name from URL".into());
     }
-    let tmp = std::env::temp_dir().join(format!("clawdpanel-update-{asset_name}"));
+    let dir = tempfile::Builder::new()
+        .prefix("clawdpanel-update-")
+        .tempdir()
+        .map_err(|e| format!("failed to create temp folder: {e}"))?;
+    let installer = dir.path().join(asset_name);
 
     let mut resp = reqwest::get(download_url)
         .await
@@ -472,7 +542,7 @@ where
     }
 
     let total = resp.content_length().unwrap_or(0);
-    let mut out = std::fs::File::create(&tmp).map_err(|e| format!("failed to create temp file: {e}"))?;
+    let mut out = std::fs::File::create_new(&installer).map_err(|e| format!("failed to create temp file: {e}"))?;
     let mut downloaded: u64 = 0;
     const MB: f64 = 1024.0 * 1024.0;
 
@@ -492,14 +562,28 @@ where
     }
     drop(out);
 
-    let app_path = std::env::current_exe().map_err(|e| format!("failed to get executable path: {e}"))?;
-    let app_path = resolve_relaunch_path(&app_path);
+    let got = file_sha256(&installer).map_err(|e| format!("failed to check download: {e}"))?;
+    if got != sha256 {
+        return Err("the download does not match the release's checksum".into());
+    }
+    Ok((dir, installer))
+}
 
-    run_silent_installer(&tmp, &app_path).map_err(|e| format!("failed to run silent installer: {e}"))?;
+/// The SHA-256 of a file in lower-case hex.
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
 
-    #[cfg(windows)]
-    crate::release_app_bar();
-    std::process::exit(0);
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Opens `url` in the user's browser (the releases-page handoff for installs with
@@ -521,6 +605,7 @@ mod tests {
         ReleaseAsset {
             name: name.into(),
             browser_download_url: url.into(),
+            digest: None,
         }
     }
 
@@ -546,12 +631,117 @@ mod tests {
             ("", ""), // manual install / dev build: no in-place update
         ];
         for (flavor, want) in cases {
-            assert_eq!(
-                select_update_asset_for(flavor, &assets),
-                want,
-                "flavor {flavor:?}"
-            );
+            let got = select_update_asset_for(flavor, &assets).map_or("", |a| a.browser_download_url.as_str());
+            assert_eq!(got, want, "flavor {flavor:?}");
         }
+    }
+
+    #[test]
+    fn asset_sha256_only_when_valid() {
+        let hex = "Ab".repeat(32);
+        let cases = [
+            (Some(format!("sha256:{hex}")), Some("ab".repeat(32))),
+            (None, None),
+            (Some(String::new()), None),
+            (Some(hex.clone()), None),
+            (Some(format!("sha512:{hex}")), None),
+            (Some(format!("sha256:{}", &hex[1..])), None),
+            (Some(format!("sha256:{}", "g".repeat(64))), None),
+        ];
+        for (digest, want) in cases {
+            let a = ReleaseAsset { digest: digest.clone(), ..asset("a", "b") };
+            assert_eq!(a.sha256(), want, "{digest:?}");
+        }
+        // As the release API sends it, with and without the field.
+        let a: ReleaseAsset =
+            serde_json::from_str(r#"{"name":"a","browser_download_url":"b","digest":null}"#).unwrap();
+        assert_eq!(a.sha256(), None);
+        let a: ReleaseAsset = serde_json::from_str(r#"{"name":"a","browser_download_url":"b"}"#).unwrap();
+        assert_eq!(a.sha256(), None);
+    }
+
+    /// Serves `body` once on a local port and returns the URL of `name` there.
+    fn serve_once(name: &str, body: &'static [u8]) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/{name}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0; 1024];
+            while !req.ends_with(b"\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+            }
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            s.write_all(body).unwrap();
+        });
+        url
+    }
+
+    fn download(body: &'static [u8], sha256: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
+        let url = serve_once("setup.exe", body);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(download_installer(&url, sha256, |_, _, _| {}))
+    }
+
+    // The SHA-256 of "abc" (FIPS 180-2, appendix B.1).
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn download_matching_the_checksum_is_kept() {
+        let (dir, installer) = download(b"abc", ABC_SHA256).unwrap();
+        assert_eq!(installer, dir.path().join("setup.exe"));
+        assert_eq!(std::fs::read(&installer).unwrap(), b"abc");
+        let (other, _) = download(b"abc", ABC_SHA256).unwrap();
+        assert_ne!(dir.path(), other.path(), "each download gets its own folder");
+    }
+
+    #[test]
+    fn download_with_another_checksum_is_refused() {
+        for (body, sha256) in [(&b"abd"[..], ABC_SHA256), (b"abc", ""), (b"", ABC_SHA256)] {
+            let err = download(body, sha256).unwrap_err();
+            assert!(err.contains("checksum"), "{err}");
+        }
+    }
+
+    /// Runs the real install line with stand-ins for the installer and the app, in
+    /// a folder whose name PowerShell could misread. Only on CI: elsewhere Windows
+    /// would ask for admin rights.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_install_line_installs_then_starts_the_app() {
+        if std::env::var_os("CI").is_none() {
+            eprintln!("skipped: needs CI, where no admin prompt comes up");
+            return;
+        }
+        let base = tempfile::Builder::new().prefix("it's $home \u{2019}x ").tempdir().unwrap();
+        let download = base.path().join("download");
+        std::fs::create_dir(&download).unwrap();
+        let installer = download.join("setup.cmd");
+        std::fs::write(&installer, "@echo %1>\"%~dp0..\\installed.txt\"\r\n").unwrap();
+        let app = base.path().join("app.cmd");
+        std::fs::write(
+            &app,
+            "@if exist \"%~dp0installed.txt\" echo yes>\"%~dp0started.tmp\"\r\n\
+             @move \"%~dp0started.tmp\" \"%~dp0started.txt\"\r\n",
+        )
+        .unwrap();
+
+        run_silent_installer(&installer, &app).unwrap();
+
+        let started = base.path().join("started.txt");
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !started.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(started.exists(), "the app was not started after the installer");
+        let args = std::fs::read_to_string(base.path().join("installed.txt")).unwrap();
+        assert_eq!(args.trim(), "/S");
+        assert!(!download.exists(), "the download was not removed");
     }
 
     // Port of TestInstallFlavorManualBinary + TestInstallFlavorAppImage. Kept in
