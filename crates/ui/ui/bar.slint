@@ -144,6 +144,8 @@ export global Backend {
 export global RadioBridge {
     // off | load | on | err (drives the play/pause icon + color).
     in property <string> status: "off";
+    // What went wrong; shown in the title's place while the status is "err".
+    in property <string> message: "";
     in property <string> station-name: "---";
     in property <bool> shuffle-on: false;
     // Whether the active station can step track-by-track (gates the ‹ › chips).
@@ -239,7 +241,17 @@ component RadioCluster inherits Rectangle {
         ? clamp(RadioBridge.pos / RadioBridge.dur, 0.0, 1.0)
         : 1.0;
     property <length> scroll-x: 0;
-    property <string> marquee-text: "NOW PLAYING " + RadioBridge.station-name + " · ";
+    // An error message scrolls by three times, then the station's name is back: the bar
+    // must not keep drawing for a radio that is silent.
+    property <int> rounds: 0;
+    property <bool> shows-message:
+        RadioBridge.status == "err" && RadioBridge.message != "" && root.rounds < 3;
+    property <bool> scrolls: RadioBridge.status == "on" || root.shows-message;
+    property <string> marquee-text: root.shows-message
+        ? RadioBridge.message.to-uppercase()
+        : "NOW PLAYING " + RadioBridge.station-name + " · ";
+    property <string> status: RadioBridge.status;
+    changed status => { root.scroll-x = 0; root.rounds = 0; }
 
     property <color> title-color: radio-ta.has-hover ? Theme.clay : Theme.lbl;
     property <color> vol-lbl-color: radio-ta.has-hover ? Theme.clay : Theme.lbl;
@@ -250,15 +262,15 @@ component RadioCluster inherits Rectangle {
         height: 100%;
     }
 
-    // Marquee scroll: nudge the title left while playing, re-entering from the
+    // Marquee scroll: nudge the text left, re-entering from the
     // right edge after a fixed run (Slint has no looping animation, and ids
     // inside `if` aren't visible here, so we use a fixed reset distance).
     marquee-timer := Timer {
         interval: 30ms;
-        running: RadioBridge.status == "on" && !RadioBridge.timeline-open;
+        running: root.scrolls && !RadioBridge.timeline-open;
         triggered => {
             root.scroll-x -= 1px;
-            if (root.scroll-x <= -340px) { root.scroll-x = 168px; }
+            if (root.scroll-x <= -340px) { root.scroll-x = 168px; root.rounds += 1; }
         }
     }
 
@@ -296,12 +308,12 @@ component RadioCluster inherits Rectangle {
             clip: true;
 
             // ── marquee / idle title ──
-            if !RadioBridge.timeline-open && RadioBridge.status == "on" : Glyph {
+            if !RadioBridge.timeline-open && root.scrolls : Glyph {
                 x: root.scroll-x;
                 text: root.marquee-text;
                 color: root.title-color;
             }
-            if !RadioBridge.timeline-open && RadioBridge.status != "on" : Glyph {
+            if !RadioBridge.timeline-open && !root.scrolls : Glyph {
                 x: 0;
                 text: RadioBridge.station-name == "" ? "CLAUDE FM" : RadioBridge.station-name;
                 color: root.title-color;

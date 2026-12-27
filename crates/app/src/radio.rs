@@ -84,7 +84,10 @@ fn apply_event(bar: &BarWindow, ev: &Event) {
         }
         State::Playing => rb.set_status("on".into()),
         State::Paused | State::Idle => rb.set_status("off".into()),
-        State::Error => rb.set_status("err".into()),
+        State::Error => {
+            rb.set_message(ev.err.as_str().into());
+            rb.set_status("err".into());
+        }
         // Transient: a track finished and the engine is advancing — keep "on".
         State::Ended => {}
     }
