@@ -1,5 +1,8 @@
-//! System tray (tray-icon + muda) — S5 (#52). Linux-only for now; the Windows /
-//! macOS tray backends land with the parity slices (S10 / S11).
+//! System tray (tray-icon + muda) — S5 (#52), on Linux and Windows. The macOS
+//! tray lands with its parity slice (S11).
+//!
+//! On Windows the icon belongs to a hidden window of the thread that builds it,
+//! so the Slint event loop there delivers its clicks without any help.
 //!
 //! tray-icon's Linux backend is the StatusNotifierItem / AppIndicator host,
 //! driven by GTK + GLib over D-Bus. Rather than spin a second GTK loop, we init
@@ -58,10 +61,16 @@ impl Tray {
         active_account: usize,
         active_monitor: usize,
     ) -> Option<Tray> {
+        #[cfg(target_os = "linux")]
         if let Err(e) = gtk::init() {
             eprintln!("[tray] gtk init failed: {e}; tray disabled");
             return None;
         }
+
+        // Without a handler every mouse move over the icon waits in a queue that
+        // nobody reads. The menu has its own events.
+        #[cfg(windows)]
+        tray_icon::TrayIconEvent::set_event_handler(Some(|_| {}));
 
         let menu = Menu::new();
 
@@ -132,7 +141,9 @@ impl Tray {
 
     /// Iterate any pending GLib events so the AppIndicator host delivers menu
     /// activations into muda's channel. Non-blocking; call it from a Slint timer.
+    /// Nothing to do on Windows, see the top of this file.
     pub fn pump(&self) {
+        #[cfg(target_os = "linux")]
         while gtk::events_pending() {
             gtk::main_iteration_do(false);
         }
@@ -194,6 +205,13 @@ fn decode_icon(png: &[u8]) -> Option<Icon> {
             eprintln!("[tray] icon decode failed: {e}");
             return None;
         }
+    };
+    // Windows shrinks a large icon without smoothing, so hand it the tray's size.
+    #[cfg(windows)]
+    let img = {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+        image::imageops::resize(&img, size, size, image::imageops::FilterType::Lanczos3)
     };
     let (w, h) = img.dimensions();
     match Icon::from_rgba(img.into_raw(), w, h) {

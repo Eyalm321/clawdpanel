@@ -19,6 +19,8 @@
 mod dock_windows;
 mod radio;
 mod settings;
+#[cfg(any(target_os = "linux", windows))]
+mod tray;
 mod updater;
 mod menu;
 
@@ -173,7 +175,14 @@ fn main() -> Result<(), slint::PlatformError> {
         }).unwrap();
     }
     #[cfg(windows)]
-    dock_windows::start(&w, &ui, &reveal_slot);
+    {
+        dock_windows::start(&w, &ui, &reveal_slot);
+        let cfg = ui.cfg.borrow();
+        let monitors = monitor_count() as usize;
+        // The dock takes the first monitor when the chosen one is gone.
+        let active = Some(cfg.monitor.max(0) as usize).filter(|&i| i < monitors).unwrap_or(0);
+        tray::start(&w, &cfg, monitors, active);
+    }
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = &reveal_slot;
 
@@ -235,6 +244,8 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let result = slint::run_event_loop_until_quit();
+    #[cfg(any(target_os = "linux", windows))]
+    tray::stop();
     #[cfg(windows)]
     dock_windows::shutdown();
     result
@@ -318,10 +329,13 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
             #[cfg(windows)]
             dock_windows::redock();
 
-            // Access LINUX_SHELL to dock and update tray checked state
+            #[cfg(any(target_os = "linux", windows))]
+            tray::set_monitor_checked(idx);
+
+            // Access LINUX_SHELL to dock
             #[cfg(target_os = "linux")]
             LINUX_SHELL.with(|cell| {
-                if let Some((Some((xwin, monitors, ctrl, _)), Some(tray), _)) = cell.borrow().as_ref() {
+                if let Some((Some((xwin, monitors, ctrl, _)), _)) = cell.borrow().as_ref() {
                     if let Some(mon) = monitors.get(idx) {
                         let pinned = ui.cfg.borrow().pinned;
                         let click_through = ui.cfg.borrow().click_through;
@@ -347,7 +361,6 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
                             });
                         }
                     }
-                    tray.set_monitor_checked(idx);
                 }
             });
         });
@@ -365,7 +378,7 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
             };
             #[cfg(target_os = "linux")]
             LINUX_SHELL.with(|cell| {
-                if let Some((Some((xwin, monitors, ctrl, _)), _, _)) = cell.borrow().as_ref() {
+                if let Some((Some((xwin, monitors, ctrl, _)), _)) = cell.borrow().as_ref() {
                     let monitor_idx = ui.cfg.borrow().monitor as usize;
                     if let Some(mon) = monitors.get(monitor_idx) {
                         xwin.dock_to_monitor(mon, BAR_HEIGHT, pinned, monitors);
@@ -388,8 +401,8 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
         });
     }
 
-    // Tray / brand "Settings…" → open the S6 window (cross-platform; the tray
-    // pump invokes this same callback on Linux).
+    // Tray / brand "Settings…" → open the S6 window (cross-platform; a click
+    // in the tray menu invokes this same callback).
     {
         let ui = ui.clone();
         backend.on_open_settings(move || settings::open_settings(&ui));
@@ -542,23 +555,17 @@ fn dock_and_reveal(
     Some((xwin, monitors, ctrl, run))
 }
 
-/// The brand PNG embedded for the tray icon (decoded to RGBA in `tray.rs` — NOT a
-/// template icon, so the colored square survives; same asset the Go build used).
-#[cfg(target_os = "linux")]
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../build/linux/icon.png");
-
-/// Live Linux shell handles kept alive for the session: the dock/reveal tuple,
-/// the tray, and its GLib pump timer.
+/// Live Linux shell handles kept alive for the session: the dock/reveal tuple
+/// and the hover timer.
 #[cfg(target_os = "linux")]
 type LinuxShell = (
     Option<(shell::X11Window, Vec<shell::MonitorInfo>, shell::Controller, shell::RunHandle)>,
-    Option<std::rc::Rc<shell::tray::Tray>>,
-    Vec<slint::Timer>,
+    slint::Timer,
 );
 
-/// Docks the bar, starts the reveal machine, then builds + wires the system tray.
+/// Docks the bar, starts the reveal machine, then starts the system tray.
 /// Returns everything that must outlive `main`'s setup so the connection, poll
-/// loop, tray and pump timer aren't dropped before `run()`.
+/// loop and hover timer aren't dropped before `run()`.
 #[cfg(target_os = "linux")]
 fn setup_linux(
     w: &clawdpanel_ui::BarWindow,
@@ -608,95 +615,8 @@ fn setup_linux(
         }
     }
 
-    // Tray menu inputs: multiple accounts from config (S6); monitor count
-    // from the dock enumeration (≥1).
-    let accounts: Vec<String> = if cfg.accounts.is_empty() {
-        vec!["main".to_string()]
-    } else {
-        cfg.accounts.iter().map(|a| a.name.clone()).collect()
-    };
-    
-    let active_account_idx = (cfg.active_account as usize).min(accounts.len() - 1);
-    let tray = shell::tray::Tray::new(
-        TRAY_ICON_PNG,
-        env!("CARGO_PKG_VERSION"),
-        &accounts,
-        monitors_len,
-        shell::autostart::is_start_on_login(),
-        active_account_idx,
-        initial_monitor_idx,
-    )
-    .map(std::rc::Rc::new);
-
-    let timer = tray.clone().map(|t| wire_tray(w, t));
-    let mut timers = Vec::new();
-    if let Some(t) = timer {
-        timers.push(t);
-    }
-    timers.push(hover_timer);
-    (dock, tray, timers)
-}
-
-/// Wires the `Backend` tray callbacks (Quit / Settings… / ToggleStartup / account
-/// + monitor radio — the `tray.Controller` port) and starts the GLib pump timer
-/// that dispatches native menu clicks back through those same callbacks. Returns
-/// the timer so the caller keeps it alive.
-#[cfg(target_os = "linux")]
-fn wire_tray(
-    w: &clawdpanel_ui::BarWindow,
-    tray: std::rc::Rc<shell::tray::Tray>,
-) -> slint::Timer {
-    let backend = w.global::<Backend>();
-
-    // Quit: end the Slint event loop (Go `controller.Quit()` → app teardown).
-    backend.on_quit(|| {
-        let _ = slint::quit_event_loop();
-    });
-
-    // Settings: the `Backend.open-settings` callback is wired cross-platform in
-    // `wire_interactions` (opens the S6 window); the tray pump just invokes it.
-
-    // Start-on-login: flip the autostart desktop entry, then reflect the
-    // resulting on-disk state onto the checkbox (Go `App.ToggleStartup`).
-    {
-        let tray = tray.clone();
-        backend.on_toggle_startup(move || {
-            let enabled = !shell::autostart::is_start_on_login();
-            let exe = std::env::current_exe().unwrap_or_default();
-            if let Err(e) = shell::autostart::set_start_on_login(enabled, &exe) {
-                eprintln!("[tray] set start-on-login failed: {e}");
-            }
-            tray.set_startup_checked(shell::autostart::is_start_on_login());
-        });
-    }
-
-    // Account and monitor radio callbacks are now registered in wire_interactions.
-
-    // Pump GLib + dispatch tray clicks on the Slint loop. ~120ms is well under a
-    // human click cadence and cheap (events_pending short-circuits when idle).
-    let timer = slint::Timer::default();
-    let weak = w.as_weak();
-    timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(120),
-        move || {
-            tray.pump();
-            while let Some(action) = tray.poll_action() {
-                let Some(ui) = weak.upgrade() else { break };
-                let b = ui.global::<Backend>();
-                use shell::tray::TrayAction::*;
-                match action {
-                    SetAccount(i) => b.invoke_set_active_account(i as i32),
-                    SetMonitor(i) => b.invoke_set_monitor(i as i32),
-                    ToggleStartup => b.invoke_toggle_startup(),
-                    CheckForUpdates => b.invoke_check_for_updates(),
-                    OpenSettings => b.invoke_open_settings(),
-                    Quit => b.invoke_quit(),
-                }
-            }
-        },
-    );
-    timer
+    tray::start(w, cfg, monitors_len, initial_monitor_idx);
+    (dock, hover_timer)
 }
 
 /// Spawns the background poll loop: a tokio runtime on its own thread runs two
@@ -839,27 +759,3 @@ fn to_claude_bar_data(b: &clawdpanel_claude_core::BarData) -> ClaudeBarData {
         primary_model: b.primary_model.clone().into(),
     }
 }
-
-#[cfg(target_os = "linux")]
-pub fn sync_tray_account(idx: usize) {
-    LINUX_SHELL.with(|cell| {
-        if let Some((_, Some(tray), _)) = cell.borrow().as_ref() {
-            tray.set_account_checked(idx);
-        }
-    });
-}
-
-#[cfg(target_os = "linux")]
-pub fn sync_tray_monitor(idx: usize) {
-    LINUX_SHELL.with(|cell| {
-        if let Some((_, Some(tray), _)) = cell.borrow().as_ref() {
-            tray.set_monitor_checked(idx);
-        }
-    });
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn sync_tray_account(_idx: usize) {}
-
-#[cfg(not(target_os = "linux"))]
-pub fn sync_tray_monitor(_idx: usize) {}
