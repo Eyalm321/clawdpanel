@@ -84,6 +84,10 @@ jobs:
       - name: Platform tests
         run: cargo test -p clawdpanel-platform-shell
 
+      # Usage capture replaces a settings file, which Windows does in its own way.
+      - name: Claude folder tests
+        run: cargo test -p clawdpanel-claude-core
+
       - name: Radio tests
         run: cargo test -p clawdpanel-media -- --nocapture
 

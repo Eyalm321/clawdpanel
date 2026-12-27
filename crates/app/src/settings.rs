@@ -232,6 +232,16 @@ fn change_text(change: &Change) -> String {
     text.trim_end().to_string()
 }
 
+/// A path as the user knows it. On Windows a resolved path begins with `\\?\`, or with
+/// `\\?\UNC\` for a folder in the network.
+fn shown_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.strip_prefix(r"UNC\").map_or_else(|| rest.to_string(), |share| format!(r"\\{share}")),
+        None => text,
+    }
+}
+
 /// Opens (creating on first use) the settings window, refreshing its data and
 /// theme each time. The window is hidden — not destroyed — on close, so reopening
 /// is instant (mirrors the Wails "hide not close" behavior).
@@ -498,13 +508,17 @@ fn build_window(ui: &Rc<UiState>) -> Result<SettingsWindow, slint::PlatformError
             let on = capture::status(&folder) != Ok(Capture::On);
             match capture::plan(&folder, on) {
                 Ok(change) => {
-                    s.set_capture_file(change.file.display().to_string().into());
+                    s.set_capture_file(shown_path(&change.file).into());
                     s.set_capture_change(change_text(&change).into());
                     s.set_capture_note("Nothing is written yet. The rest of the file stays as it is, and a copy of it is kept beside it.".into());
                     s.set_capture_open(true);
                     *ui.capture.borrow_mut() = Some(change);
                 }
-                Err(e) => s.set_capture_note(e.into()),
+                Err(e) => {
+                    // The file is not as it was when the window showed it.
+                    show_capture(&ui, &sw);
+                    s.set_capture_note(e.into());
+                }
             }
         });
     }
@@ -515,7 +529,7 @@ fn build_window(ui: &Rc<UiState>) -> Result<SettingsWindow, slint::PlatformError
             let Some(sw) = weak.upgrade() else { return };
             let Some(change) = ui.capture.borrow_mut().take() else { return };
             let note = match change.write() {
-                Ok(Some(copy)) => format!("Written. The old file is kept as {}", copy.display()),
+                Ok(Some(copy)) => format!("Written. The old file is kept as {}", shown_path(&copy)),
                 Ok(None) => "Written.".to_string(),
                 Err(e) => e,
             };
@@ -772,6 +786,20 @@ mod tests {
         assert!(lines.iter().all(|line| line.starts_with("+ ")), "{text}");
         assert_eq!(capture_texts(&Ok(Capture::Own)).1, "");
         assert_eq!(capture_texts(&Err("why".into())), ("NOT KNOWN", "", "why"));
+    }
+
+    #[test]
+    fn a_path_is_shown_as_the_user_knows_it() {
+        for (path, shown) in [
+            (r"\\?\C:\logins\settings.json", r"C:\logins\settings.json"),
+            (r"\\?\UNC\server\share\settings.json", r"\\server\share\settings.json"),
+            (r"\\server\share\settings.json", r"\\server\share\settings.json"),
+            ("/data/settings.json", "/data/settings.json"),
+        ] {
+            assert_eq!(shown_path(Path::new(path)), shown);
+        }
+        #[cfg(windows)]
+        assert!(!shown_path(&std::env::temp_dir().canonicalize().unwrap()).contains('?'));
     }
 
     #[test]
