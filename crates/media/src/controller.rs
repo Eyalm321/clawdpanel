@@ -176,10 +176,16 @@ impl Inner {
     /// The retry-once body: re-resolve with `force_refresh=true` and replay,
     /// unless the target video changed meanwhile. Runs as its own task.
     async fn do_retry(self: Arc<Self>, video_id: String) {
+        // The resolver drops its work for another video when it is asked for this one.
+        if self.state.lock().active_video_id != video_id {
+            return;
+        }
         let fresh = match self.resolver.resolve(&video_id, true).await {
             Ok(t) => t,
             Err(e) => {
-                self.send(Event::error(video_id, e.to_string()));
+                if self.state.lock().active_video_id == video_id {
+                    self.send(Event::error(video_id, e.to_string()));
+                }
                 return;
             }
         };
@@ -265,7 +271,13 @@ impl TrackController for Inner {
         let track = match self.resolver.resolve(video_id, false).await {
             Ok(t) => t,
             Err(e) => {
-                self.state.lock().current_state = State::Error;
+                {
+                    let mut st = self.state.lock();
+                    if st.active_video_id != video_id {
+                        return Ok(()); // superseded, and the error may come from that
+                    }
+                    st.current_state = State::Error;
+                }
                 self.send(Event::error(video_id, e.to_string()));
                 return Err(e);
             }
@@ -506,6 +518,35 @@ mod tests {
         assert_eq!(evs.len(), 1, "events: {evs:?}");
         assert_eq!(evs[0].state, State::Loading);
         assert_eq!(evs[0].video_id, "vid123");
+    }
+
+    /// Ends the search for "old" with an error once "new" is asked for.
+    #[derive(Default)]
+    struct OneAtATime(tokio::sync::Notify);
+    #[async_trait]
+    impl StreamResolver for OneAtATime {
+        async fn resolve(&self, video_id: &str, _force: bool) -> Result<ResolvedTrack> {
+            if video_id == "old" {
+                self.0.notified().await;
+                return Err("another video is wanted".into());
+            }
+            self.0.notify_one();
+            Ok(ResolvedTrack { url: video_id.to_string(), is_live: false })
+        }
+    }
+
+    #[test]
+    fn the_error_of_a_video_that_was_replaced_is_dropped() {
+        let rt = rt();
+        let events = Arc::new(Mutex::new(Vec::<(State, String)>::new()));
+        let seen = events.clone();
+        let emit: EmitFn = Arc::new(move |ev| seen.lock().push((ev.state, ev.video_id)));
+        let ctrl = build(rt.handle(), Arc::new(OneAtATime::default()), emit, |_, _| Ok(()));
+        let track = ctrl.track_controller();
+        let (old, new) = rt.block_on(async { tokio::join!(track.play_video("old"), track.play_video("new")) });
+        assert_eq!((old, new), (Ok(()), Ok(())));
+        assert_eq!(*events.lock(), [(State::Loading, "old".to_string()), (State::Loading, "new".to_string())]);
+        assert_eq!(ctrl.0.state.lock().current_state, State::Loading);
     }
 
     // Ported from Go controller_test.go::TestController_RetryOnce.
