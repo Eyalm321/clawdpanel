@@ -13,6 +13,7 @@
 
 slint::include_modules!();
 
+pub mod accounts;
 pub mod bar;
 
 /// Hook the app calls once before showing any window.

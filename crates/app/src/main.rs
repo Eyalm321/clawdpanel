@@ -15,6 +15,7 @@
 // A release build is a windowed app: without this Windows opens a console with it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod accounts;
 #[cfg(windows)]
 mod dock_windows;
 mod radio;
@@ -292,6 +293,15 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
         let ui = ui.clone();
         backend.on_set_active_account(move |idx| {
             settings::set_active_account(&ui, idx);
+        });
+    }
+
+    {
+        let weak = w.as_weak();
+        backend.on_refit_accounts(move || {
+            if let Some(bar) = weak.upgrade() {
+                accounts::refit(&bar);
+            }
         });
     }
 
@@ -654,6 +664,12 @@ fn spawn_bar_engine(
                         (a.path.clone(), a.name.clone())
                     };
                     let bar = clawdpanel_claude_core::load_bar_data(&path, &name).await;
+                    let live = bar.live.clone().map(|usage| (path, usage));
+                    let before =
+                        std::mem::replace(&mut *shared_data.live.lock().unwrap(), live.clone());
+                    if before != live {
+                        shared_data.accounts_changed.notify_one();
+                    }
                     let features = shared_data.features.lock().unwrap().clone();
                     let hourly_gate = bar.hourly_percent >= 0.0;
                     shared_data.hourly_gate.store(hourly_gate, Ordering::Relaxed);
@@ -669,6 +685,42 @@ fn spawn_bar_engine(
                             // a doubled/dangling "·").
                             settings::apply_features_to_bar(&ui, &features, hourly_gate);
                             g.set_data(to_claude_bar_data(&bar));
+                        }
+                    });
+                }
+            });
+
+            // Row of all accounts: files, and what the data path has already fetched
+            // for the active one. It never waits on the network, so a switched or
+            // edited account shows at once.
+            let accounts_weak = weak.clone();
+            let shared_accounts = shared.clone();
+            let accounts = tokio::spawn(async move {
+                let mut logins = clawdpanel_claude_core::Logins::default();
+                let mut tick =
+                    tokio::time::interval(std::time::Duration::from_secs(REFRESH_SECONDS));
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = shared_accounts.accounts_changed.notified() => {}
+                    }
+                    let (folders, active) = shared_accounts.accounts.lock().unwrap().clone();
+                    let ids = logins.of(folders.iter().map(|f| f.path.as_path()));
+                    let live = shared_accounts.live.lock().unwrap().clone();
+                    let live = live.filter(|(path, _)| {
+                        folders.get(active).is_some_and(|f| f.path == *path)
+                    });
+                    let rows = clawdpanel_claude_core::read_accounts(
+                        &folders,
+                        &ids,
+                        active,
+                        live.as_ref().map(|(_, usage)| usage),
+                        std::time::SystemTime::now().into(),
+                    );
+                    let w = accounts_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w.upgrade() {
+                            accounts::show(&ui, rows);
                         }
                     });
                 }
@@ -697,7 +749,7 @@ fn spawn_bar_engine(
                 }
             });
 
-            let _ = tokio::join!(data, status);
+            let _ = tokio::join!(data, accounts, status);
         });
     });
 }

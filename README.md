@@ -50,6 +50,7 @@ _Animated demos coming soon. For now, see [the bar layout above](#-clawdpanel) a
 
 - **Live token usage** — weekly + hourly consumption, percentage, shaded progress bar, reset countdown
 - **Multi-account** — switch any number of Claude accounts (separate `~/.claude` paths) via tray or Settings
+- **All accounts at a glance** — with two or more logins, the bar shows the weekly and 5-hour usage of each one side by side
 - **Multi-monitor docking** — pick the target monitor at any time; reserves screen space on Windows + Linux X11
 - **Pin / auto-hide on hover** — unpin to slide the bar off-screen; cursor at top edge slides it back
 - **System tray** — switch account, switch monitor, toggle start-on-login, manage accounts, quit
@@ -183,6 +184,16 @@ Embedded YouTube audio stream — no browser windows needed.
 - 🎛️ **Dual control**: scroll-wheel adjusts in 5 % steps; clicking `VOL` cycles in 10 % steps.
 - 💾 **State persistence**: volume and theme saved to `localStorage`.
 
+### All accounts side by side
+
+With two or more logins set up, the account part of the bar becomes a row: name, weekly usage and 5-hour usage, each with the time to its reset. Click an account to switch to it.
+
+- **Shared logins**: folders signed in to the same login share one limit, so they are one entry, marked `×2`.
+- **Old numbers**: the active account shows the numbers ClawdPanel fetches for it anyway. Every other entry comes from the last `rate_limits.json` its folder wrote. From one hour on it is pale and tells its age (`9H OLD`). A window that has ended since then shows `---`.
+- **Narrow screens**: the row shortens itself and never moves the radio, monitor, theme and pin controls. The meters go first, then the model and BUSY/IDLE, then the ends of long names, and only then reset times.
+
+Each account needs its own capture: see [how live usage capture works](#%EF%B8%8F-configuration).
+
 ### Smart status overrides
 
 Dynamic and static `OFFLINE` indicators are translated globally into a lavender **`IDLE`** badge (`#b1b9f9`) to preserve your active CLI context.
@@ -217,6 +228,10 @@ even when Claude Code is pointed at a proxy (e.g. `ANTHROPIC_BASE_URL`, Headroom
 doesn't relay rate-limit data. The statusline-written `rate_limits.json` is used as a
 fallback when the direct fetch is unavailable (offline, expired token). Set
 `CLAWDPANEL_DISABLE_LIVE_USAGE=1` to disable the direct fetch and use the file only.
+
+**Privacy:** to count a shared login once, ClawdPanel reads one id (`oauthAccount.accountUuid`)
+from each configured account's `.claude.json`. It keeps the id in memory only and never logs,
+stores or sends it. The row of all accounts makes no network request of its own.
 
 ---
 
@@ -263,6 +278,8 @@ claude config set statuslineCommand "node -e \"const fs=require('fs');const p=re
 ```
 
 Every Claude prompt then writes a tiny JSON payload to `rate_limits.json`, which ClawdPanel picks up instantly.
+
+The command above always writes to the default Claude folder. For an account in another folder, set the hook in that folder's `settings.json` and write to that folder instead.
 
 </details>
 
