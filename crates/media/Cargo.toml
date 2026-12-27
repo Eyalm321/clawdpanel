@@ -33,25 +33,26 @@ rusty_ytdl = { version = "0.7", default-features = false, features = ["rustls-tl
 gstreamer = "0.23"
 
 [target.'cfg(windows)'.dependencies]
-# Windows audio backend: the system's own MediaPlayer.
+# Windows audio backend: the system's own MediaPlayer, fed by hand for live DASH.
+roxmltree = "0.21"
 windows = { version = "0.62", features = [
     "Foundation",
     "Media_Core",
+    "Media_MediaProperties",
     "Media_Playback",
     "Media_Streaming_Adaptive",
+    "Storage_Streams",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # Decoding to WAV shows whether a stream has sound without a sound device.
 windows = { version = "0.62", features = [
     "Media_Devices",
-    "Media_MediaProperties",
     "Media_Transcoding",
-    "Storage_Streams",
 ] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "test-util"] }
 # Real XML parse for the staticizer acceptance gate (mirrors Go's encoding/xml
-# well-formedness check); already in the lockfile as a transitive dep.
+# well-formedness check), and for the tests of the Windows live reader.
 roxmltree = "0.21"
