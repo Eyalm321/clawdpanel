@@ -6,7 +6,7 @@
 #
 # Works on `statusLine` in settings.json of the default Claude folder. Install
 # adds our command where there is no status line, never replacing one. Uninstall
-# removes our own command only. Other keys are preserved, and a file with
+# removes our own command only, the one of older versions included. Other keys are preserved, and a file with
 # nothing to change is not written. If the file isn't a JSON object, the script
 # logs a warning and exits 0 without modifying it.
 
@@ -19,9 +19,12 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # The statusline command captures Claude Code's rate-limit payloads to
-# ~/.claude/rate_limits.json on every prompt. Keep this in sync with the
-# command documented in README.md.
-$StatuslineCommand = "node -e ""const fs=require('fs');const p=require('path');const os=require('os');const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);fs.writeFileSync(p.join(os.homedir(),'.claude','rate_limits.json'),JSON.stringify({...parsed,captured_at:Date.now()}))}"""
+# rate_limits.json in the session's Claude folder on every prompt. Keep this in
+# sync with the command documented in README.md.
+$StatuslineCommand = "node -e ""const fs=require('fs');const p=require('path');const os=require('os');const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);fs.writeFileSync(p.join(process.env.CLAUDE_CONFIG_DIR||p.join(os.homedir(),'.claude'),'rate_limits.json'),JSON.stringify({...parsed,captured_at:Date.now()}))}"""
+# The command up to 2.2.13, which always saves to the default folder.
+$OldCommand = $StatuslineCommand.Replace("process.env.CLAUDE_CONFIG_DIR||p.join(os.homedir(),'.claude')", "os.homedir(),'.claude'")
+$Ours = @($StatuslineCommand, $OldCommand)
 
 $ClaudeDir = Join-Path $env:USERPROFILE '.claude'
 $SettingsPath = Join-Path $ClaudeDir 'settings.json'
@@ -52,7 +55,7 @@ $settings.PSObject.Properties | ForEach-Object { $bag[$_.Name] = $_.Value }
 
 $changed = $false
 $statusLine = $bag['statusLine']
-$isOurs = $statusLine -is [System.Management.Automation.PSCustomObject] -and $statusLine.command -ceq $StatuslineCommand
+$isOurs = $statusLine -is [System.Management.Automation.PSCustomObject] -and $Ours -ccontains $statusLine.command
 
 if ($Mode -eq 'install') {
     if ($null -eq $statusLine) {
@@ -68,7 +71,7 @@ if ($Mode -eq 'install') {
 }
 
 # Old versions wrote the command under this key, which Claude Code never read.
-if ($bag['statuslineCommand'] -ceq $StatuslineCommand) {
+if ($Ours -ccontains $bag['statuslineCommand']) {
     $bag.Remove('statuslineCommand')
     $changed = $true
 }

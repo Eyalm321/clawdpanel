@@ -276,7 +276,7 @@ If you built from source or use the AppImage, add this to that `settings.json`:
 ```json
 "statusLine": {
   "type": "command",
-  "command": "node -e \"const fs=require('fs');const p=require('path');const os=require('os');const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);fs.writeFileSync(p.join(os.homedir(),'.claude','rate_limits.json'),JSON.stringify({...parsed,captured_at:Date.now()}))}\""
+  "command": "node -e \"const fs=require('fs');const p=require('path');const os=require('os');const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);fs.writeFileSync(p.join(process.env.CLAUDE_CONFIG_DIR||p.join(os.homedir(),'.claude'),'rate_limits.json'),JSON.stringify({...parsed,captured_at:Date.now()}))}\""
 }
 ```
 
@@ -284,7 +284,7 @@ If you have a status line of your own, let its command also save the JSON it get
 
 Every Claude prompt then writes a tiny JSON payload to `rate_limits.json`, which ClawdPanel picks up instantly.
 
-The command above always writes to the default Claude folder. For an account in another folder, set the hook in that folder's `settings.json` and write to that folder instead.
+The command writes to the folder the session uses. For an account in another folder, set the same hook in that folder's `settings.json`.
 
 </details>
 

@@ -34,13 +34,17 @@ import json, os, sys, tempfile
 # A linked file is changed where it is, so the link stays.
 path = os.path.realpath(sys.argv[1])
 
-# Only this exact command is ours. Keep it in sync with the install script.
+# Only this exact command and the one before it are ours. Keep it in sync with the install script.
 STATUSLINE_CMD = (
     "node -e \"const fs=require('fs');const p=require('path');const os=require('os');"
     "const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);"
-    "fs.writeFileSync(p.join(os.homedir(),'.claude','rate_limits.json'),"
+    "fs.writeFileSync(p.join(process.env.CLAUDE_CONFIG_DIR||p.join(os.homedir(),'.claude'),'rate_limits.json'),"
     "JSON.stringify({...parsed,captured_at:Date.now()}))}\""
 )
+# The command up to 2.2.13, which always saves to the default folder.
+OLD_CMD = STATUSLINE_CMD.replace(
+    "process.env.CLAUDE_CONFIG_DIR||p.join(os.homedir(),'.claude')", "os.homedir(),'.claude'")
+OURS = (STATUSLINE_CMD, OLD_CMD)
 
 if not os.path.exists(path):
     sys.exit(0)
@@ -57,9 +61,9 @@ except (UnicodeDecodeError, json.JSONDecodeError):
 before = dict(settings)
 
 status_line = settings.get("statusLine")
-if isinstance(status_line, dict) and status_line.get("command") == STATUSLINE_CMD:
+if isinstance(status_line, dict) and status_line.get("command") in OURS:
     del settings["statusLine"]
-if settings.get("statuslineCommand") == STATUSLINE_CMD:
+if settings.get("statuslineCommand") in OURS:
     del settings["statuslineCommand"]
 
 if settings == before:
