@@ -133,7 +133,7 @@ fn open_window(st: &Rc<UpdateState>, res: UpdateCheckResult) {
     }
 
     let b = w.global::<UpdateBridge>();
-    b.set_current(if res.current.is_empty() { "dev".into() } else { res.current.clone().into() });
+    b.set_current(shown_version(&res.current).into());
     b.set_latest(if res.latest.is_empty() { "—".into() } else { res.latest.clone().into() });
     // On error show the message in the notes box; else the changelog (the window
     // renders the empty-notes fallback itself).
@@ -151,6 +151,14 @@ fn open_window(st: &Rc<UpdateState>, res: UpdateCheckResult) {
     b.set_progress_details("0.00 / 0.00 MB".into());
 
     let _ = w.show();
+}
+
+/// The window puts its own `v` before it; a release is built with the tag, which has one.
+fn shown_version(version: &str) -> String {
+    match shell_updater::trim_version(version) {
+        version if version.is_empty() => "dev".into(),
+        version => version,
+    }
 }
 
 /// Builds the update window and wires the `UpdateBridge` callbacks.
@@ -315,4 +323,14 @@ pub fn smoke_close() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_is_shown_without_the_v_of_the_tag() {
+        assert_eq!(["v1.2.3", "1.2.3", ""].map(shown_version), ["1.2.3", "1.2.3", "dev"]);
+    }
 }

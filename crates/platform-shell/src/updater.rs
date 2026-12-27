@@ -70,7 +70,7 @@ struct ReleasePayload {
 
 /// Trim surrounding whitespace + a leading `v` (Go's
 /// `strings.TrimPrefix(strings.TrimSpace(v), "v")`).
-fn trim_version(v: &str) -> String {
+pub fn trim_version(v: &str) -> String {
     v.trim().strip_prefix('v').unwrap_or(v.trim()).to_string()
 }
 

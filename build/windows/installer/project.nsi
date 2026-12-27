@@ -157,12 +157,12 @@ Section "uninstall"
     # Windows cannot delete a program that runs. Asked to close, the app gives its
     # strip of the screen back and takes its tray icon away. What still runs after
     # that is ended.
-    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "${PRODUCT_EXECUTABLE}"'
+    nsExec::Exec /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /IM "${PRODUCT_EXECUTABLE}"'
     Pop $0
     ${If} $0 == 0
         Sleep 3000
     ${EndIf}
-    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXECUTABLE}"'
+    nsExec::Exec /TIMEOUT=10000 '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXECUTABLE}"'
     Pop $0
 
     # First of all, so that a program that cannot be deleted keeps its uninstaller
