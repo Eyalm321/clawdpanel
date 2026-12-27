@@ -87,13 +87,18 @@ fn segment(number: usize) -> Segment {
     let (tfdt, _) = find(&whole, traf + 8, traf + traf_size, b"tfdt");
     let (trun, _) = find(&whole, traf + 8, traf + traf_size, b"trun");
     let start = u64::from_be_bytes(whole[tfdt + 12..tfdt + 20].try_into().unwrap());
-    // The test files' `trun` holds a data offset and one size per frame.
-    assert_eq!(u32_at(&whole, trun + 8), 0x201);
+    // The test files' `trun` holds a data offset and per frame a size, in the last
+    // file after a duration.
+    let entry = match u32_at(&whole, trun + 8) & 0xFF_FFFF {
+        0x201 => 4,
+        0x301 => 8,
+        flags => panic!("trun flags {flags:x}"),
+    };
     let count = u32_at(&whole, trun + 12) as usize;
     let mut at = moof + u32_at(&whole, trun + 16) as usize;
     let frames = (0..count)
         .map(|i| {
-            let size = u32_at(&whole, trun + 20 + 4 * i) as usize;
+            let size = u32_at(&whole, trun + 16 + entry * (i + 1)) as usize;
             at += size;
             whole[at - size..at].to_vec()
         })
