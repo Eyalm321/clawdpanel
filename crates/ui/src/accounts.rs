@@ -12,8 +12,9 @@ use crate::bar::BAR_CHARS;
 const MIN_NAME: usize = 4;
 /// Room the radio title gives up (`RadioCluster` halves its 168px viewport).
 const RADIO_GIVES: f32 = 84.0;
-/// Keeps a rounding difference to the real text width from cutting a glyph.
-const SLACK: f32 = 6.0;
+/// Left free at the end. `text` already rounds up as Slint does, so this only
+/// covers a stray pixel.
+const SLACK: f32 = 2.0;
 
 /// The texts of one account.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -107,9 +108,16 @@ fn fit_names(f: &mut Fit, rows: &[RowText], tail: [&str; 2], room: f32) -> bool 
 }
 
 /// Cuts names to `cap` characters. Where that makes two names equal, the cut ones
-/// keep their last character, so "client-1" and "client-2" stay apart.
+/// keep their last character, so "client-1" and "client-2" stay apart. A cut name
+/// does not end in the dash or space between two words.
 fn shorten(names: &[&str], cap: usize) -> Vec<String> {
-    let cut = |n: &str| n.chars().take(cap).collect::<String>();
+    let cut = |n: &str| {
+        let short: String = n.chars().take(cap).collect();
+        match short.trim_end_matches(['-', '_', ' ']) {
+            word if short != *n && !word.is_empty() => word.to_string(),
+            _ => short,
+        }
+    };
     names
         .iter()
         .enumerate()
@@ -127,14 +135,19 @@ fn shorten(names: &[&str], cap: usize) -> Vec<String> {
 }
 
 /// Width of `text` in the bar's font: Cascadia Mono is 1200/2048 em wide and
-/// `Glyph` adds 0.22px per character.
+/// `Glyph` adds 0.22px per character. Slint rounds each text up to a whole pixel.
 fn text(text: &str, size: f32) -> f32 {
-    text.chars().count() as f32 * (size * 1200.0 / 2048.0 + 0.22)
+    (text.chars().count() as f32 * (size * 1200.0 / 2048.0 + 0.22)).ceil()
 }
 
 /// A "·" separator: 8px glyph with 5px on each side.
 fn sep() -> f32 {
-    10.0 + 8.0 * 1200.0 / 2048.0
+    10.0 + (8.0_f32 * 1200.0 / 2048.0).ceil()
+}
+
+/// The meter: two texts, its filled and its empty part.
+fn meter() -> f32 {
+    (BAR_CHARS as f32 * (11.0 * 1200.0 / 2048.0 - 0.11)).ceil() + 1.0
 }
 
 /// Width of the row as `AccountCell` and `BarWindow` in `bar.slint` lay it out.
@@ -142,7 +155,7 @@ fn width(f: &Fit, rows: &[RowText], tail: [&str; 2]) -> f32 {
     let cell = |label: &str, c: &CellText, reset: bool| {
         let mut w = GAP + text(label, 11.0) + INNER + text(&c.value, 11.0);
         if f.meters {
-            w += INNER + BAR_CHARS as f32 * (11.0 * 1200.0 / 2048.0 - 0.11);
+            w += INNER + meter();
         }
         if reset && !c.reset.is_empty() {
             w += INNER + text(&c.reset, 11.0);
@@ -184,7 +197,8 @@ mod tests {
     use super::*;
 
     const TAIL: [&str; 2] = ["OPUS 5.6", "BUSY"];
-    /// Left of the controls with one radio station, measured on the real bar.
+    /// Room for the row. On screen the mascot and the controls take about 660px with
+    /// one radio station; 702 keeps a margin.
     const LAPTOP: f32 = 1536.0 - 702.0;
     const WIDE: f32 = 2560.0 - 702.0;
 
@@ -280,5 +294,18 @@ mod tests {
         assert_eq!(shorten(&["CLIENT-1", "CLIENT-2", "HOME"], 4), ["CLI1", "CLI2", "HOME"]);
         assert_eq!(shorten(&["WORK", "WORKSHOP"], 4), ["WORK", "WORP"]);
         assert_eq!(shorten(&["ÄÖÜÄÖÜ"], 4), ["ÄÖÜÄ"]);
+        assert_eq!(shorten(&["TEST-ACCOUNT", "HOME-"], 5), ["TEST", "HOME-"]);
+        assert_eq!(shorten(&["TEST-ACCOUNT", "TEST"], 5), ["TESTT", "TEST"]);
+        assert_eq!(shorten(&["------"], 4), ["----"]);
+    }
+
+    /// 175px is the highlighted account in a screenshot of the bar.
+    #[test]
+    fn the_width_is_the_one_on_screen() {
+        let mut work = row("WORK", "×2", true);
+        work.weekly = Some(CellText { value: "24%".into(), reset: "3D 4H".into() });
+        let mut f = fit(&[work.clone()], TAIL, WIDE, true);
+        (f.meters, f.model, f.hourly_reset) = (false, false, false);
+        assert_eq!(width(&f, &[work], TAIL), 175.0);
     }
 }
