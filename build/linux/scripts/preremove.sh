@@ -31,7 +31,8 @@ fi
 sudo -u "$TARGET_USER" "$PYTHON" - "$SETTINGS_PATH" <<'PYEOF'
 import json, os, sys, tempfile
 
-path = sys.argv[1]
+# A linked file is changed where it is, so the link stays.
+path = os.path.realpath(sys.argv[1])
 
 # Only this exact command is ours. Keep it in sync with the install script.
 STATUSLINE_CMD = (
@@ -50,7 +51,7 @@ try:
         settings = json.loads(data) if data else {}
     if not isinstance(settings, dict):
         sys.exit(0)
-except json.JSONDecodeError:
+except (UnicodeDecodeError, json.JSONDecodeError):
     sys.exit(0)
 
 before = dict(settings)

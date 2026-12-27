@@ -198,8 +198,10 @@ impl Controller {
     /// Sets the initial visual state without animating: pinned ⇒ expanded, else
     /// follow the cursor. When starting collapsed it snaps the window above the
     /// screen edge and hides it so nothing flashes on launch. Call after
-    /// [`Controller::configure`].
+    /// [`Controller::configure`]. Ends a slide in progress, see
+    /// [`Controller::cancel_slide`].
     pub fn init(&self) {
+        self.cancel_slide();
         let mut s = {
             let st = self.sh.st.lock().unwrap();
             Snapshot {
@@ -222,6 +224,12 @@ impl Controller {
             // onto it.
             self.sh.ops.clip_top(width_px(&s.mon), s.bar_height, s.bar_height);
         }
+    }
+
+    /// Makes a slide in progress stop at its next frame. Call it before moving the
+    /// window some other way, or the slide would move it back.
+    pub fn cancel_slide(&self) {
+        self.sh.anim_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Reports whether the bar is currently on-screen.
@@ -445,6 +453,12 @@ pub struct RunHandle {
 impl RunHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for RunHandle {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

@@ -27,7 +27,8 @@ fi
 sudo -u "$TARGET_USER" "$PYTHON" - "$SETTINGS_PATH" <<'PYEOF'
 import json, os, sys, tempfile
 
-path = sys.argv[1]
+# A linked file is changed where it is, so the link stays.
+path = os.path.realpath(sys.argv[1])
 
 STATUSLINE_CMD = (
     "node -e \"const fs=require('fs');const p=require('path');const os=require('os');"
@@ -47,7 +48,7 @@ if os.path.exists(path):
         if not isinstance(settings, dict):
             print(f"ClawdPanel: {path} is not a JSON object; skipping.", file=sys.stderr)
             sys.exit(0)
-    except json.JSONDecodeError as e:
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
         print(f"ClawdPanel: {path} is not valid JSON ({e}); skipping.", file=sys.stderr)
         sys.exit(0)
 

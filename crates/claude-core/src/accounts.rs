@@ -9,7 +9,7 @@ use crate::api::{read_capture, ApiUsage};
 use crate::compute::format_duration;
 use crate::login::LoginId;
 use chrono::{DateTime, Duration, Utc};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A configured Claude folder.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,26 +46,36 @@ pub struct AccountUsage {
 }
 
 /// Reads every folder's capture and merges the folders that share a login.
-/// `logins[i]` belongs to `folders[i]`, and `live` to the active folder.
+/// `logins[i]` belongs to `folders[i]`. `live` holds fetched numbers and the folder
+/// they were fetched for; the active row shows them if that folder is in it.
 pub fn read_accounts(
     folders: &[AccountFolder],
     logins: &[Option<LoginId>],
     active: usize,
-    live: Option<&ApiUsage>,
+    live: Option<(&Path, &ApiUsage)>,
     now: DateTime<Utc>,
 ) -> Vec<AccountUsage> {
+    let has_window = |u: &ApiUsage| {
+        window(u.weekly_percent, u.reset_at, now).is_some()
+            || window(u.hourly_percent, u.hourly_reset_at, now).is_some()
+    };
     group_folders(folders, logins)
         .into_iter()
         .map(|members| {
             let at = members.iter().position(|&i| i == active);
+            // A newer capture without a running window must not hide an older one
+            // that has numbers to show.
             let newest = || {
                 members
                     .iter()
                     .filter_map(|&i| read_capture(&folders[i].path))
-                    .max_by_key(|c| c.captured_at)
+                    .max_by_key(|c| (has_window(&c.usage), c.captured_at))
             };
-            let (usage, captured_at) = match live.filter(|_| at.is_some()) {
-                Some(live) => (live.clone(), None),
+            let live = live.filter(|(path, _)| {
+                at.is_some() && members.iter().any(|&i| folders[i].path == *path)
+            });
+            let (usage, captured_at) = match live {
+                Some((_, live)) => (live.clone(), None),
                 None => newest()
                     .map_or((ApiUsage::unavailable(), None), |c| (c.usage, c.captured_at)),
             };
@@ -122,7 +132,6 @@ mod tests {
     use super::*;
     use crate::test_dir::TestDir;
     use chrono::TimeZone;
-    use std::path::Path;
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 5, 31, 12, 0, 0).unwrap()
@@ -231,11 +240,42 @@ mod tests {
             ..ApiUsage::unavailable()
         };
 
-        let rows = read_accounts(&f, &[None, None], 0, Some(&live), now());
+        let rows = read_accounts(&f, &[None, None], 0, Some((&f[0].path, &live)), now());
         assert_eq!(rows[0].weekly, Some(UsageWindow { percent: 0.3, reset_in: String::new() }));
         assert_eq!(rows[0].hourly, Some(UsageWindow { percent: 0.1, reset_in: "2H 0M".into() }));
         assert_eq!(rows[0].age, "");
         assert_eq!((rows[1].weekly.as_ref().unwrap().percent, rows[1].age.as_str()), (0.61, "9H OLD"));
+
+        // Numbers of the account that was active before a switch are not shown.
+        let rows = read_accounts(&f, &[None, None], 1, Some((&f[0].path, &live)), now());
+        assert_eq!(rows[0].weekly.as_ref().unwrap().percent, 0.25);
+        assert_eq!(rows[1].weekly.as_ref().unwrap().percent, 0.61);
+
+        // Unless both folders have the same login, and so the same limit.
+        let logins = [LoginId::new("one"), LoginId::new("one")];
+        let rows = read_accounts(&f, &logins, 1, Some((&f[0].path, &live)), now());
+        assert_eq!((rows.len(), rows[0].name.as_str()), (1, "home"));
+        assert_eq!(rows[0].weekly.as_ref().unwrap().percent, 0.3);
+    }
+
+    #[test]
+    fn shared_login_skips_a_newer_capture_without_a_running_window() {
+        let dir = TestDir::new();
+        let f = [
+            folder(dir.path(), "work", Duration::hours(2), 40.0),
+            folder(dir.path(), "work-2", Duration::minutes(5), 50.0),
+        ];
+        let ended = format!(
+            r#"{{"captured_at":{},"rate_limits":{{"seven_day":{{"used_percentage":90,"resets_at":{}}}}}}}"#,
+            (now() - Duration::minutes(5)).timestamp_millis(),
+            (now() - Duration::minutes(1)).timestamp(),
+        );
+        std::fs::write(f[1].path.join("rate_limits.json"), ended).unwrap();
+        let logins = [LoginId::new("one"), LoginId::new("one")];
+
+        let row = read_accounts(&f, &logins, 0, None, now()).remove(0);
+        assert_eq!(row.weekly.unwrap().percent, 0.4);
+        assert_eq!(row.age, "2H OLD");
     }
 
     #[test]

@@ -114,7 +114,7 @@ class Steps:
         self.assert_unchanged("install", {**OTHER_KEYS, "statusLine": self.ours()})
 
     def test_uninstall_removes_ours(self):
-        before = json.dumps({**OTHER_KEYS, "statusLine": self.ours()}).encode()
+        before = json.dumps({**OTHER_KEYS, "statusLine": self.ours()}, ensure_ascii=False).encode()
         after, _ = self.step("uninstall", before)
         self.assertEqual(json.loads(after), OTHER_KEYS)
 
@@ -134,11 +134,14 @@ class Steps:
         after, _ = self.step("uninstall", old)
         self.assertEqual(json.loads(after), OTHER_KEYS)
         self.assert_unchanged("uninstall", {**OTHER_KEYS, "statuslineCommand": "mine"})
+        self.assert_unchanged("install", {**OTHER_KEYS, "statusLine": ours, "statuslineCommand": "mine"})
 
     def test_a_file_that_is_no_json_object_is_left(self):
-        for text in (b"{ not json", b"[1, 2]"):
+        # The last one is Latin-1, not UTF-8.
+        for text in (b"{ not json", b"[1, 2]", b'{"note": "caf\xe9"}'):
             for mode in ("install", "uninstall"):
-                self.assert_unchanged(mode, text)
+                output = self.assert_unchanged(mode, text)
+                self.assertNotIn("Traceback", output)
 
 
 class Linux(Steps, unittest.TestCase):
@@ -173,6 +176,32 @@ class LinuxUpgrade(unittest.TestCase):
 
 class MacOS(Steps, unittest.TestCase):
     command = staticmethod(embedded(("darwin", "scripts", "postinstall"), ("darwin", "scripts", "preuninstall")))
+
+
+@unittest.skipIf(os.name == "nt", "the shell installers")
+class LinkedSettings(unittest.TestCase):
+    """settings.json as a symbolic link, as people have it who keep it in a repository."""
+
+    def test_the_link_stays_and_its_file_is_changed(self):
+        for system in (Linux, MacOS):
+            with self.subTest(system=system.__name__), tempfile.TemporaryDirectory() as home:
+                for folder in (".claude", "dotfiles"):
+                    os.mkdir(os.path.join(home, folder))
+                target = os.path.join(home, "dotfiles", "claude.json")
+                with open(target, "w", encoding="utf-8") as f:
+                    json.dump(OTHER_KEYS, f)
+                settings = os.path.join(home, ".claude", "settings.json")
+                link = os.path.join("..", "dotfiles", "claude.json")
+                os.symlink(link, settings)
+                for mode, expected in (("install", {**OTHER_KEYS, "statusLine": Linux().ours()}),
+                                       ("uninstall", OTHER_KEYS)):
+                    command, code = system.command(settings, mode)
+                    subprocess.run(command, input=code, text=True, encoding="utf-8",
+                                   check=True, stdout=subprocess.DEVNULL)
+                    self.assertEqual(os.readlink(settings), link)
+                    with open(target, encoding="utf-8") as f:
+                        self.assertEqual(json.load(f), expected)
+                    self.assertEqual(os.listdir(os.path.dirname(target)), ["claude.json"])
 
 
 @unittest.skipUnless(POWERSHELL, "no PowerShell here")

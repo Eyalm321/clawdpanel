@@ -86,36 +86,31 @@ impl UiState {
     }
 }
 
-/// Resolves the [`AccountSel`] for the config's active account, falling back to
-/// the default `~/.claude` when the path is empty or the index is out of range.
-fn active_account_sel(cfg: &Config) -> AccountSel {
-    let fallback = || AccountSel {
-        path: clawdpanel_claude_core::default_account_path()
-            .unwrap_or_else(|| PathBuf::from(".claude")),
-        name: "main".to_string(),
-    };
-    let idx = cfg.active_account;
-    if idx < 0 {
-        return fallback();
-    }
-    match cfg.accounts.get(idx as usize) {
-        Some(a) if !a.path.is_empty() => AccountSel {
-            path: PathBuf::from(&a.path),
-            name: a.name.clone(),
-        },
-        _ => fallback(),
+/// The folder a configured path stands for: an empty one is the default folder.
+fn account_path(path: &str) -> PathBuf {
+    if path.is_empty() {
+        clawdpanel_claude_core::default_account_path().unwrap_or_else(|| PathBuf::from(".claude"))
+    } else {
+        PathBuf::from(path)
     }
 }
 
-/// Every configured folder (an empty path is the default one) + the active index.
+/// Resolves the [`AccountSel`] for the config's active account, falling back to
+/// the default folder when the index is out of range.
+fn active_account_sel(cfg: &Config) -> AccountSel {
+    let active = usize::try_from(cfg.active_account).ok().and_then(|i| cfg.accounts.get(i));
+    match active {
+        Some(a) => AccountSel { path: account_path(&a.path), name: a.name.clone() },
+        None => AccountSel { path: account_path(""), name: "main".to_string() },
+    }
+}
+
+/// Every configured folder + the active index.
 fn account_folders(cfg: &Config) -> (Vec<AccountFolder>, usize) {
-    let folders = cfg.accounts.iter().map(|a| AccountFolder {
-        name: a.name.clone(),
-        path: match a.path.as_str() {
-            "" => clawdpanel_claude_core::default_account_path().unwrap_or_default(),
-            path => PathBuf::from(path),
-        },
-    });
+    let folders = cfg
+        .accounts
+        .iter()
+        .map(|a| AccountFolder { name: a.name.clone(), path: account_path(&a.path) });
     (folders.collect(), cfg.active_account.max(0) as usize)
 }
 
@@ -160,8 +155,7 @@ pub fn set_active_account(ui: &Rc<UiState>, idx: i32) {
     crate::tray::set_account_checked(ui.cfg.borrow().active_account.max(0) as usize);
 
     if let Ok(mut a) = ui.shared.active.lock() {
-        a.path = PathBuf::from(&acc.path);
-        a.name = acc.name.clone();
+        *a = active_account_sel(&ui.cfg.borrow());
     }
     if let Ok(mut a) = ui.shared.accounts.lock() {
         *a = account_folders(&ui.cfg.borrow());
@@ -654,5 +648,23 @@ fn refresh_account_count(ui: &Rc<UiState>) {
     if let Some(bar) = ui.bar.upgrade() {
         let n = ui.cfg.borrow().accounts.len() as i32;
         bar.global::<ClaudeBar>().set_accounts_count(n.max(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_account_path_is_the_default_folder_everywhere() {
+        let mut cfg = config::defaults();
+        cfg.accounts = vec![clawdpanel_types::Account { name: "work".into(), path: String::new() }];
+        cfg.active_account = 0;
+        let active = active_account_sel(&cfg);
+        assert_eq!(active.name, "work");
+        assert_eq!(active.path, account_path(""));
+        assert_eq!(account_folders(&cfg).0[0].path, active.path);
+        cfg.active_account = 7;
+        assert_eq!(active_account_sel(&cfg).name, "main");
     }
 }

@@ -680,11 +680,13 @@ fn spawn_bar_engine(
                         if let Some(ui) = w.upgrade() {
                             let g = ui.global::<ClaudeBar>();
                             g.set_status(bar.status.clone().into());
+                            // Before the features: they fit the accounts row to
+                            // the room this data leaves.
+                            g.set_data(to_claude_bar_data(&bar));
                             // Recompute segment visibility + separators from the
                             // live feature flags (so a hidden segment never leaves
                             // a doubled/dangling "·").
                             settings::apply_features_to_bar(&ui, &features, hourly_gate);
-                            g.set_data(to_claude_bar_data(&bar));
                         }
                     });
                 }
@@ -707,14 +709,11 @@ fn spawn_bar_engine(
                     let (folders, active) = shared_accounts.accounts.lock().unwrap().clone();
                     let ids = logins.of(folders.iter().map(|f| f.path.as_path()));
                     let live = shared_accounts.live.lock().unwrap().clone();
-                    let live = live.filter(|(path, _)| {
-                        folders.get(active).is_some_and(|f| f.path == *path)
-                    });
                     let rows = clawdpanel_claude_core::read_accounts(
                         &folders,
                         &ids,
                         active,
-                        live.as_ref().map(|(_, usage)| usage),
+                        live.as_ref().map(|(path, usage)| (path.as_path(), usage)),
                         std::time::SystemTime::now().into(),
                     );
                     let w = accounts_weak.clone();

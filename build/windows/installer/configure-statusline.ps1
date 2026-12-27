@@ -30,8 +30,9 @@ $settings = [pscustomobject]@{}
 if (Test-Path -LiteralPath $SettingsPath) {
     try {
         # Not Get-Content: Windows PowerShell reads a file without a BOM in the
-        # system's code page, and the file is UTF-8.
-        $raw = [System.IO.File]::ReadAllText($SettingsPath)
+        # system's code page, and the file is UTF-8. $true: other bytes are an
+        # error, else they would be written back as replacement characters.
+        $raw = [System.IO.File]::ReadAllText($SettingsPath, (New-Object System.Text.UTF8Encoding $false, $true))
         if (-not [string]::IsNullOrWhiteSpace($raw)) {
             $settings = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
         }
