@@ -4,10 +4,11 @@
 #   configure-statusline.ps1 install
 #   configure-statusline.ps1 uninstall
 #
-# Reads $env:USERPROFILE\.claude\settings.json (creating {} if missing),
-# sets or removes the `statuslineCommand` key, and writes back atomically.
-# Other keys in the file are preserved. If the file exists but isn't valid
-# JSON, the script logs a warning and exits 0 without modifying it.
+# Works on `statusLine` in settings.json of the default Claude folder. Install
+# adds our command where there is no status line, never replacing one. Uninstall
+# removes our own command only. Other keys are preserved, and a file with
+# nothing to change is not written. If the file isn't a JSON object, the script
+# logs a warning and exits 0 without modifying it.
 
 param(
     [Parameter(Position = 0, Mandatory = $true)]
@@ -25,47 +26,63 @@ $StatuslineCommand = "node -e ""const fs=require('fs');const p=require('path');c
 $ClaudeDir = Join-Path $env:USERPROFILE '.claude'
 $SettingsPath = Join-Path $ClaudeDir 'settings.json'
 
-if (-not (Test-Path $ClaudeDir)) {
-    New-Item -ItemType Directory -Force -Path $ClaudeDir | Out-Null
-}
-
-$settings = $null
-if (Test-Path $SettingsPath) {
+$settings = [pscustomobject]@{}
+if (Test-Path -LiteralPath $SettingsPath) {
     try {
-        $raw = Get-Content -Raw -LiteralPath $SettingsPath
-        if ([string]::IsNullOrWhiteSpace($raw)) {
-            $settings = [pscustomobject]@{}
-        } else {
-            $settings = $raw | ConvertFrom-Json -ErrorAction Stop
+        # Not Get-Content: Windows PowerShell reads a file without a BOM in the
+        # system's code page, and the file is UTF-8.
+        $raw = [System.IO.File]::ReadAllText($SettingsPath)
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $settings = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
         }
     } catch {
         Write-Warning "ClawdPanel: $SettingsPath is not valid JSON; skipping statusline configuration."
         exit 0
     }
-} else {
-    $settings = [pscustomobject]@{}
+    if ($settings -isnot [System.Management.Automation.PSCustomObject]) {
+        Write-Warning "ClawdPanel: $SettingsPath is not a JSON object; skipping statusline configuration."
+        exit 0
+    }
 }
 
-# Promote to a hashtable so we can add/remove keys without reflection gymnastics.
-$bag = @{}
+# Promote to a dictionary so we can add/remove keys without reflection gymnastics.
+$bag = [ordered]@{}
 $settings.PSObject.Properties | ForEach-Object { $bag[$_.Name] = $_.Value }
 
+$changed = $false
+$statusLine = $bag['statusLine']
+$isOurs = $statusLine -is [System.Management.Automation.PSCustomObject] -and $statusLine.command -ceq $StatuslineCommand
+
 if ($Mode -eq 'install') {
-    # "statusLine" is the key Claude Code actually reads; older installs wrote
-    # the nonexistent "statuslineCommand" (cleaned up on both paths).
-    $bag['statusLine'] = @{ type = 'command'; command = $StatuslineCommand }
-    $bag.Remove('statuslineCommand') | Out-Null
-} else {
-    if ($bag['statusLine'] -is [hashtable] -or $bag['statusLine'] -is [pscustomobject]) {
-        if ("$($bag['statusLine'].command)" -like '*rate_limits.json*') { $bag.Remove('statusLine') | Out-Null }
+    if ($null -eq $statusLine) {
+        $bag['statusLine'] = [ordered]@{ type = 'command'; command = $StatuslineCommand }
+        $changed = $true
+    } elseif (-not $isOurs) {
+        Write-Output "ClawdPanel: $SettingsPath has a status line of your own; it is left as it is."
+        Write-Output "  To capture usage with it, see 'How live usage capture works' in the README."
     }
-    $bag.Remove('statuslineCommand') | Out-Null
+} elseif ($isOurs) {
+    $bag.Remove('statusLine')
+    $changed = $true
+}
+
+# Old versions wrote the command under this key, which Claude Code never read.
+if ($bag['statuslineCommand'] -ceq $StatuslineCommand) {
+    $bag.Remove('statuslineCommand')
+    $changed = $true
+}
+
+if (-not $changed) { exit 0 }
+
+if (-not (Test-Path -LiteralPath $ClaudeDir)) {
+    New-Item -ItemType Directory -Force -Path $ClaudeDir | Out-Null
 }
 
 # Serialize. ConvertTo-Json default depth is 2 — bump to be safe for nested user keys.
 $json = $bag | ConvertTo-Json -Depth 32
 
 $tmp = "$SettingsPath.tmp"
-Set-Content -LiteralPath $tmp -Value $json -Encoding UTF8
+# Without a BOM, which Set-Content would add in Windows PowerShell.
+[System.IO.File]::WriteAllText($tmp, $json + "`n", (New-Object System.Text.UTF8Encoding $false))
 Move-Item -Force -LiteralPath $tmp -Destination $SettingsPath
 Write-Output "ClawdPanel: statusline $Mode complete ($SettingsPath)"
