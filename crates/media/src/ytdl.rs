@@ -28,6 +28,7 @@ use regex::{Captures, Regex};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::runtime::Handle;
+use tokio::sync::SemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use rusty_ytdl::search::{Playlist, PlaylistSearchOptions};
@@ -52,8 +53,9 @@ const DASH_BODY_TTL: Duration = Duration::from_millis(1500);
 /// Caps concurrent upstream segment fetches. Bounds the deep readahead's startup
 /// fan-out so it can't open dozens of googlevideo connections at once (→ 403
 /// storm). The on-demand player request acquires this blocking (priority);
-/// readahead prefetch yields to it (try-acquire), so prefetch can never starve
-/// the segment the player needs now. Overridable via `CLAWD_SEG_CONCURRENCY`.
+/// readahead prefetch yields to it and leaves one slot free, so prefetch can never
+/// starve the segment the player needs now. Overridable via `CLAWD_SEG_CONCURRENCY`
+/// (2 or more).
 const UPSTREAM_CONCURRENCY: usize = 8;
 /// Readahead depth: how many segments ahead of the player the proxy keeps warm in
 /// RAM. ~2s/segment, so 40 ≈ 80s — comfortably more than one adaptivedemux buffer
@@ -70,7 +72,7 @@ static UPSTREAM_SEM: Lazy<tokio::sync::Semaphore> = Lazy::new(|| {
     let n = std::env::var("CLAWD_SEG_CONCURRENCY").ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(UPSTREAM_CONCURRENCY);
-    tokio::sync::Semaphore::new(n.max(1))
+    tokio::sync::Semaphore::new(n.max(2))
 });
 
 static RE_BASE_URL: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?s)<BaseURL\b([^>]*)>(.*?)</BaseURL>"#).unwrap());
@@ -94,6 +96,15 @@ struct SegmentEntry {
     at: Instant,
 }
 
+
+/// How far the read-ahead of one video has come.
+struct ReadAhead {
+    /// A segment address of the player and its number: the pattern for the others.
+    url: String,
+    sq: i64,
+    next: i64,
+    until: i64,
+}
 
 struct TrackEntry {
     track: ResolvedTrack,
@@ -124,6 +135,8 @@ pub struct YtdlResolver {
     live_dash_body: Mutex<HashMap<String, ManifestBody>>,
     bound_clients: Mutex<HashMap<std::net::IpAddr, reqwest::Client>>,
     segment_cache: Mutex<HashMap<String, SegmentEntry>>,
+    /// The running read-ahead per video.
+    read_ahead: Mutex<HashMap<String, ReadAhead>>,
     /// Highest segment `sq` per video the CDN has actually served (HTTP 200/206),
     /// learned from real fetches. Prefetch probes only just past this so it doesn't
     /// storm googlevideo with 403s on not-yet-published future segments.
@@ -191,6 +204,7 @@ impl YtdlResolver {
             live_dash_body: Mutex::new(HashMap::new()),
             bound_clients: Mutex::new(HashMap::new()),
             segment_cache: Mutex::new(HashMap::new()),
+            read_ahead: Mutex::new(HashMap::new()),
             max_served_sq: Mutex::new(HashMap::new()),
             current_baseurl: Mutex::new(HashMap::new()),
             refresher_running: Mutex::new(std::collections::HashSet::new()),
@@ -966,10 +980,9 @@ impl YtdlResolver {
     }
 
     async fn proxy_segment(self: &Arc<Self>, _headers: &HeaderMap, target_url: &str) -> Response {
-        // Trigger prefetch for the NEXT segments (N+1 and N+2)
         self.trigger_prefetch(target_url);
 
-        match self.fetch_or_await_segment(target_url, false).await {
+        match self.fetch_or_await_segment(target_url, None).await {
             Ok(body_bytes) => {
                 let mut builder = Response::builder().status(StatusCode::OK);
                 builder = builder.header(header::CONTENT_TYPE, "audio/mp4");
@@ -1077,9 +1090,8 @@ impl YtdlResolver {
         // googlevideo (which then throttles the IP, 403ing the *real* segments too).
         let probe_margin: i64 = std::env::var("CLAWD_PREFETCH_PROBE").ok()
             .and_then(|s| s.parse().ok()).unwrap_or(PREFETCH_PROBE_MARGIN);
-        let probe_ceil = parse_video_id(url)
-            .and_then(|vid| self.max_served_sq.lock().get(&vid).copied())
-            .map(|served| served + probe_margin);
+        let vid = parse_video_id(url).unwrap_or_default();
+        let probe_ceil = self.max_served_sq.lock().get(&vid).map(|served| served + probe_margin);
 
         // Maintain a deep readahead window so the proxy keeps the next ~80s of
         // segments warm in RAM. adaptivedemux2 buffers in bursts: it fills its
@@ -1093,27 +1105,69 @@ impl YtdlResolver {
         // window from starving the on-demand request or stampeding googlevideo.
         let depth: i64 = std::env::var("CLAWD_PREFETCH_DEPTH").ok()
             .and_then(|s| s.parse().ok()).unwrap_or(READAHEAD_DEPTH);
-        for offset in 1..=depth {
-            let next_sq = sq_num + offset;
-            if let Some(ceil) = probe_ceil {
-                if next_sq > ceil {
-                    break;
+        let until = probe_ceil.map_or(sq_num + depth, |ceil| ceil.min(sq_num + depth));
+        {
+            let mut running = self.read_ahead.lock();
+            if let Some(ahead) = running.get_mut(&vid) {
+                ahead.next = ahead.next.max(sq_num + 1);
+                ahead.until = ahead.until.max(until);
+                return;
+            }
+            let ahead = ReadAhead { url: url.to_string(), sq: sq_num, next: sq_num + 1, until };
+            running.insert(vid.clone(), ahead);
+        }
+        self.rt.spawn(Arc::clone(self).run_read_ahead(vid));
+    }
+
+    /// Fetches the segments ahead of the player, the nearest one first. One job per
+    /// video does this: with a job per segment, chance gave out the slots, and the
+    /// player waited for a next segment that stood in line behind forty others.
+    async fn run_read_ahead(self: Arc<Self>, vid: String) {
+        loop {
+            let permit = read_ahead_slot().await;
+            let next = {
+                let mut running = self.read_ahead.lock();
+                let next = match (permit, running.get_mut(&vid)) {
+                    (Some(permit), Some(ahead)) => self.next_ahead(ahead).map(|url| (permit, url)),
+                    _ => None,
+                };
+                if next.is_none() {
+                    running.remove(&vid);
                 }
-            }
-            let next_url = url.replace(&format!("/sq/{}/", sq_num), &format!("/sq/{}/", next_sq));
-
-            if self.segment_cache.lock().contains_key(&next_url) {
-                continue;
-            }
-
-            let me = Arc::clone(self);
+                next
+            };
+            let Some((permit, url)) = next else { return };
+            let me = Arc::clone(&self);
             self.rt.spawn(async move {
-                let _ = me.fetch_or_await_segment(&next_url, true).await;
+                let _ = me.fetch_or_await_segment(&url, Some(permit)).await;
             });
         }
     }
 
-    async fn fetch_or_await_segment(self: &Arc<Self>, url: &str, is_prefetch: bool) -> std::result::Result<Bytes, String> {
+    /// The next segment that is neither here nor on its way. Never goes back, so a
+    /// segment that is not published yet is asked for once, not again and again.
+    fn next_ahead(&self, ahead: &mut ReadAhead) -> Option<String> {
+        while ahead.next <= ahead.until {
+            let url = ahead
+                .url
+                .replace(&format!("/sq/{}/", ahead.sq), &format!("/sq/{}/", ahead.next));
+            ahead.next += 1;
+            let key = self.remap_to_current_session(&url);
+            if !self.segment_cache.lock().contains_key(&key) {
+                return Some(url);
+            }
+        }
+        None
+    }
+
+    /// The read-ahead comes with its upstream slot; the player, without one, gets its
+    /// own here.
+    async fn fetch_or_await_segment(
+        self: &Arc<Self>,
+        url: &str,
+        slot: Option<SemaphorePermit<'static>>,
+    ) -> std::result::Result<Bytes, String> {
+        let is_prefetch = slot.is_some();
         // Re-point onto the CURRENT live session first, so the cache key and the
         // upstream fetch both use fresh-session URLs. A rotated-out session (stale
         // `ei`) thus never reaches the player as a 403 — the root of the periodic
@@ -1139,8 +1193,11 @@ impl YtdlResolver {
                     self.note_served_sq(url);
                     return Ok(bytes);
                 }
+                Some(SegmentState::InFlight(_)) if is_prefetch => {
+                    return Err("already on its way".to_string());
+                }
                 Some(SegmentState::InFlight(mut rx)) => {
-                    println!("[ProxySegment] Request in-flight, awaiting completion for (is_prefetch={}): {}", is_prefetch, url);
+                    println!("[ProxySegment] Request in-flight, awaiting completion for the player: {}", url);
                     let mut success_bytes = None;
                     loop {
                         {
@@ -1166,27 +1223,13 @@ impl YtdlResolver {
                     if let Some(bytes) = success_bytes {
                         return Ok(bytes);
                     }
-                    if !is_prefetch {
-                        println!("[ProxySegment] In-flight request failed, caller is player. Removing from cache and retrying upstream fetch directly.");
-                        {
-                            let mut cache = self.segment_cache.lock();
-                            let remove_entry = if let Some(entry) = cache.get(url) {
-                                match &entry.state {
-                                    SegmentState::InFlight(entry_rx) => {
-                                        entry_rx.same_channel(&rx)
-                                    }
-                                    _ => false,
-                                }
-                            } else {
-                                false
-                            };
-                            if remove_entry {
-                                cache.remove(url);
-                            }
-                        }
-                        continue;
-                    } else {
-                        return Err("in-flight request failed".to_string());
+                    println!("[ProxySegment] In-flight request failed. Removing from cache and retrying upstream fetch directly.");
+                    let mut cache = self.segment_cache.lock();
+                    let same = cache.get(url).is_some_and(|entry| {
+                        matches!(&entry.state, SegmentState::InFlight(entry_rx) if entry_rx.same_channel(&rx))
+                    });
+                    if same {
+                        cache.remove(url);
                     }
                 }
                 None => {
@@ -1201,32 +1244,9 @@ impl YtdlResolver {
                     );
 
                     println!("[ProxySegment] Cache miss (is_prefetch={}), fetching segment from upstream: {}", is_prefetch, url);
-                    // Acquire an upstream slot. The on-demand player request (the
-                    // segment GStreamer needs NOW) acquires blocking — it has
-                    // priority. Readahead prefetch yields to it (try-acquire with
-                    // backoff), so a deep readahead can never queue ahead of, and
-                    // starve, the live request. Prefetch that can't get a slot
-                    // within the window simply gives up (it will be retried on the
-                    // next request, or fetched on demand).
-                    let _permit = if is_prefetch {
-                        let mut got = None;
-                        for _ in 0..200 {
-                            if let Ok(p) = UPSTREAM_SEM.try_acquire() {
-                                got = Some(p);
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        match got {
-                            Some(p) => p,
-                            None => {
-                                self.segment_cache.lock().remove(url);
-                                let _ = tx.send(SegmentStatus::Failed);
-                                return Err("prefetch upstream slot timeout".to_string());
-                            }
-                        }
-                    } else {
-                        UPSTREAM_SEM.acquire().await.unwrap()
+                    let _slot = match slot {
+                        Some(slot) => slot,
+                        None => UPSTREAM_SEM.acquire().await.unwrap(),
                     };
                     // On-demand (player) 403: the live-edge segment is announced in the
                     // manifest but the CDN hasn't started serving it yet. Returning the
@@ -1348,6 +1368,21 @@ impl YtdlResolver {
     }
 }
 
+/// Waits up to 10 s for an upstream slot, without a place in line: a waiting player
+/// goes first, and one slot stays free for it. Without a slot the read-ahead ends,
+/// until the player's next request starts it again.
+async fn read_ahead_slot() -> Option<SemaphorePermit<'static>> {
+    for _ in 0..200 {
+        if UPSTREAM_SEM.available_permits() > 1 {
+            if let Ok(slot) = UPSTREAM_SEM.try_acquire() {
+                return Some(slot);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -1421,6 +1456,58 @@ impl futures_util::Stream for ReceiverStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The player asks for the next segment within moments of the first one, so the
+    /// segments it needs first have to come first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_read_ahead_starts_with_the_nearest_segment_and_never_holds_up_the_player() {
+        let asked: Arc<Mutex<Vec<(String, i64)>>> = Arc::default();
+        let log = asked.clone();
+        let app = Router::new().route(
+            "/id/:video/sq/:sq/lmt/1",
+            get(move |AxumPath((video, sq)): AxumPath<(String, i64)>| async move {
+                log.lock().push((video, sq));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                "sound"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let none = HeaderMap::new();
+        let segment = |video: &str, sq: i64| format!("{server}/id/{video}/sq/{sq}/lmt/1");
+        let order = |video: &str| -> Vec<i64> {
+            asked.lock().iter().filter(|(v, _)| v == video).map(|(_, sq)| *sq).collect()
+        };
+        let all_asked = |video: &'static str, count: usize| async move {
+            for _ in 0..200 {
+                if order(video).len() >= count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            order(video)
+        };
+
+        assert_eq!(resolver.proxy_segment(&none, &segment("first", 100)).await.status(), StatusCode::OK);
+        let count = READAHEAD_DEPTH as usize + 1;
+        let first = all_asked("first", count).await;
+        assert_eq!(first.len(), count, "{first:?}");
+        for (place, sq) in first.iter().enumerate() {
+            // Requests that run side by side may arrive in any order.
+            let ahead = sq - 100 - place as i64;
+            assert!(ahead <= UPSTREAM_CONCURRENCY as i64, "{sq} too early: {first:?}");
+        }
+
+        // A segment the read-ahead has not come to yet goes out at once.
+        let (one, far) = (segment("second", 100), segment("second", 130));
+        let (a, b) = tokio::join!(resolver.proxy_segment(&none, &one), resolver.proxy_segment(&none, &far));
+        assert_eq!((a.status(), b.status()), (StatusCode::OK, StatusCode::OK));
+        let second = order("second");
+        let place = second.iter().position(|sq| *sq == 130).unwrap();
+        assert!(place <= 2 * UPSTREAM_CONCURRENCY, "{second:?}");
+    }
 
     #[test]
     #[ignore]
