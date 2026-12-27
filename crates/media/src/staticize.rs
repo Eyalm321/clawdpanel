@@ -21,6 +21,7 @@ static RE_LIVE_ATTRS: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"\s*(yt:)?(minimumUpdatePeriod|timeShiftBufferDepth|availabilityStartTime|mpdRequestTime|mpdResponseTime|earliestMediaSequence)="[^"]*""#).unwrap()
 });
 static RE_SEG_DUR: Lazy<Regex> = Lazy::new(|| Regex::new(r#"<S\b[^>]*?\bd="(\d+)""#).unwrap());
+static RE_SEG_START: Lazy<Regex> = Lazy::new(|| Regex::new(r#"<S\b[^>]*?\bt=""#).unwrap());
 static RE_SEG_REPEAT: Lazy<Regex> = Lazy::new(|| Regex::new(r#"<S\b[^>]*?\br=""#).unwrap());
 static RE_PERIOD_START: Lazy<Regex> = Lazy::new(|| Regex::new(r#"<Period start="PT[0-9.]+S""#).unwrap());
 static RE_VIDEO_SET: Lazy<Regex> =
@@ -197,9 +198,9 @@ fn staticize_live_mpd_windowed(body: &str, window_ms: i64, drop_trailing: usize)
 /// the time the player asks for them.
 const REWIND_MARGIN_SEGS: i64 = 3;
 
-/// The longest ending of a segment address that is copied to the older ones. Real ones
-/// have about 20 characters.
-const MAX_ADDRESS_ENDING: usize = 2000;
+/// The most text that the older segments may add to a manifest, for all its lists
+/// together. Real ones add about 0.1 MB.
+const MAX_ADDED: usize = 4 * 1024 * 1024;
 
 /// Lists older segments too, until `out` covers the window and the held back edge.
 /// Some streams list only their last few seconds, which would play as a few seconds
@@ -254,13 +255,20 @@ fn older_segments(body: &str, out: &str, window_ms: i64, drop_trailing: usize) -
     if durations.iter().any(|d| *d != durations[0]) {
         return None;
     }
+    // A start time counts on what comes before it.
+    if RE_SEG_START.is_match(out) {
+        return None;
+    }
+    // What one older segment adds, in all lists.
+    let mut added = 0;
     // Every list has to count up from `first`, or its older addresses are a guess.
     for block in RE_SEG_LIST_BLOCK.find_iter(out) {
+        added += RE_S_ENTRY.find(block.as_str()).map_or(0, |m| m.len());
+        added += RE_SEG_URL.find(block.as_str()).map_or(0, |m| m.len());
         let urls = RE_SEG_URL.find_iter(block.as_str());
         for (url, seq) in urls.zip(first..) {
             let media = RE_SEG_MEDIA.captures(url.as_str())?;
-            let ending = media.get(2).map_or(0, |m| m.len());
-            if media[1].parse::<i64>().ok()? != seq || ending > MAX_ADDRESS_ENDING {
+            if media[1].parse::<i64>().ok()? != seq {
                 return None;
             }
         }
@@ -269,7 +277,8 @@ fn older_segments(body: &str, out: &str, window_ms: i64, drop_trailing: usize) -
     let want = (window_ms / seg_ms + drop_trailing as i64).min(rewind_ms / seg_ms - REWIND_MARGIN_SEGS);
     // A stream that began a moment ago has nothing before segment 0.
     let count = (want - durations.len() as i64).min(first).min(offset / seg_ms);
-    (count > 0).then_some(OlderSegments { first, count, seg_ms })
+    let fits = usize::try_from(count).ok()?.checked_mul(added)? <= MAX_ADDED;
+    (count > 0 && fits).then_some(OlderSegments { first, count, seg_ms })
 }
 
 /// Rewrites the integer attribute matched by `re` inside `tag` by applying `f`.
@@ -441,11 +450,10 @@ mod tests {
 
     #[test]
     fn older_segments_do_not_take_over_the_attributes_of_the_first() {
-        let mpd = short_list(7200).replacen(r#"<S d="2000"/>"#, r#"<S t="9" d="2000" yt:cuepoint="x"/>"#, 1);
+        let mpd = short_list(7200).replacen(r#"<S d="2000"/>"#, r#"<S d="2000" yt:cuepoint="x"/>"#, 1);
         let out = staticize_live_mpd_windowed(&mpd, 20 * 1000, 0).expect("staticize");
         assert_eq!(listed(&out)[0], (4993..5003).collect::<Vec<i64>>());
         assert_eq!(out.matches("cuepoint").count(), 1);
-        assert_eq!(out.matches(r#"t="9""#).count(), 1);
     }
 
     #[test]
@@ -464,8 +472,14 @@ mod tests {
         same(short_list(7200).replacen(r#"<S d="2000"/>"#, r#"<S d="1900"/>"#, 1));
         same(short_list(7200).replace("sq/5001/lmt/8", "sq/6001/lmt/8"));
         same(short_list(7200).replace("sq/", "part/"));
-        // An ending too long to be copied for every segment.
-        same(short_list(7200).replace("/lmt/8", &format!("/lmt/{}", "8".repeat(2000))));
+        // A start time, on the first entry or a later one.
+        same(short_list(7200).replacen(r#"<S d="2000"/>"#, r#"<S t="9" d="2000"/>"#, 1));
+        same(short_list(7200).replace(r#"<S d="2000"/></"#, r#"<S d="2000" t="9"/></"#));
+        // The 12 older segments would add too much: a huge address, or a great many lists.
+        same(short_list(7200).replace("/lmt/8", &format!("/lmt/{}", "8".repeat(MAX_ADDED / 12))));
+        let list = r#"<SegmentList><SegmentURL media="sq/5000/lmt/8"/></SegmentList>"#;
+        let many = list.repeat(MAX_ADDED / 12 / 30);
+        same(short_list(7200).replace("</AdaptationSet>", &format!("{many}</AdaptationSet>")));
     }
 
     #[test]

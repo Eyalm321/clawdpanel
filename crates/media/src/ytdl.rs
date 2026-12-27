@@ -30,11 +30,11 @@ use regex::{Captures, Regex};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::runtime::Handle;
-use tokio::sync::SemaphorePermit;
+use tokio::sync::{watch, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use rusty_ytdl::search::{Playlist, PlaylistSearchOptions};
-use rusty_ytdl::{Video, VideoFormat, VideoOptions, RequestOptions};
+use rusty_ytdl::{RequestOptions, Video, VideoFormat, VideoInfo, VideoOptions};
 
 use crate::address;
 use crate::channel::{self, KnownStream};
@@ -255,6 +255,25 @@ impl YtdlResolver {
         format!("{}{path}", self.prefix)
     }
 
+    /// YouTube's answer for a video, with only the addresses of its stream servers.
+    async fn video_info(&self, video_id: &str) -> Result<VideoInfo> {
+        let options = VideoOptions {
+            request_options: RequestOptions {
+                client: Some(self.http.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let video = Video::new_with_options(video_id, options)
+            .map_err(|e| Error::new(format!("youtube: new video {video_id}: {e}")))?;
+        let mut info = video
+            .get_info()
+            .await
+            .map_err(|e| Error::new(format!("youtube: get video info for {video_id}: {e}")))?;
+        keep_streams([&mut info.dash_manifest_url, &mut info.hls_manifest_url], &mut info.formats);
+        Ok(info)
+    }
+
     /// Resolves the underlying stream URL (HLS manifest, `/dash` proxy URL, or a
     /// direct googlevideo VOD URL). (Go `resolveDirect`.)
     async fn resolve_direct(&self, video_id: &str, force_refresh: bool) -> Result<ResolvedTrack> {
@@ -271,19 +290,7 @@ impl YtdlResolver {
             }
         }
 
-        let options = VideoOptions {
-            request_options: RequestOptions {
-                client: Some(self.http.clone()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let video = Video::new_with_options(video_id, options)
-            .map_err(|e| Error::new(format!("youtube: new video {video_id}: {e}")))?;
-        let info = video
-            .get_info()
-            .await
-            .map_err(|e| Error::new(format!("youtube: get video info for {video_id}: {e}")))?;
+        let info = self.video_info(video_id).await?;
 
         // Livestream: prefer the DASH manifest (separate fMP4 audio track; HLS is
         // muxed MPEG-TS that clicks every segment). The manifest goes through our
@@ -440,11 +447,7 @@ impl YtdlResolver {
             // Remember this fetch's session BaseURL as the current one, so segment
             // fetches off a now-stale window get re-pointed here (see remap below).
             // First (audio) BaseURL wins — video sets are already stripped.
-            self.current_baseurl
-                .lock()
-                .entry(video_id.to_string())
-                .and_modify(|b| *b = url.to_string())
-                .or_insert_with(|| url.to_string());
+            self.set_current_baseurl(video_id, url);
             let hex_url = to_hex(url.as_bytes());
             format!("<BaseURL{}>{}</BaseURL>", attrs, self.own_url(&format!("proxy_segment/{hex_url}/")))
         }).into_owned();
@@ -474,19 +477,7 @@ impl YtdlResolver {
 
     /// Re-resolves a live stream's upstream DASH URL (expiry recovery).
     async fn reresolve_dash(&self, video_id: &str) -> Option<String> {
-        let options = VideoOptions {
-            request_options: RequestOptions {
-                client: Some(self.http.clone()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let video = Video::new_with_options(video_id, options).ok()?;
-        let info = video.get_info().await.ok()?;
-        let dash = info.dash_manifest_url?;
-        if dash.is_empty() {
-            return None;
-        }
+        let dash = self.video_info(video_id).await.ok()?.dash_manifest_url?;
         self.live_dash.lock().insert(video_id.to_string(), dash.clone());
         Some(dash)
     }
@@ -678,7 +669,7 @@ impl YtdlResolver {
         let status = upstream.status();
         println!("[Passthrough] status response: {}", status);
         if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
-            let body_text = upstream.text().await.unwrap_or_else(|_| "failed to read body".to_string());
+            let body_text = limit::error_text(upstream).await;
             println!("[Passthrough] error body: {}", body_text);
             return error_response(status, &body_text);
         }
@@ -814,10 +805,29 @@ struct HlsSubParam {
     url: Option<String>,
 }
 
-/// The log line tells a new server name of YouTube from other failures; the address
-/// stays out of it.
+/// Whether the proxy may fetch `url`. The log line tells a new server name of YouTube
+/// from other failures; the address stays out of it.
+fn takes(url: &str) -> bool {
+    let stream = address::is_stream(url);
+    if !stream {
+        log::warn!("[radio] proxy: refused an address that is not a stream of YouTube");
+    }
+    stream
+}
+
+/// Drops every address the proxy may not fetch. A format without an address, which is
+/// common, is dropped without a log line.
+fn keep_streams(manifests: [&mut Option<String>; 2], formats: &mut Vec<VideoFormat>) {
+    let kept = |url: &str| !url.is_empty() && takes(url);
+    for manifest in manifests {
+        if !manifest.as_deref().is_some_and(kept) {
+            *manifest = None;
+        }
+    }
+    formats.retain(|format| kept(&format.url));
+}
+
 fn not_a_stream() -> Response {
-    log::warn!("[radio] proxy: refused an address that is not a stream of YouTube");
     error_response(StatusCode::BAD_REQUEST, "not a stream address")
 }
 
@@ -843,7 +853,7 @@ async fn hls_master_handler(
     if resp.status() != StatusCode::OK {
         return error_response(resp.status(), "failed to fetch HLS master manifest");
     }
-    let text = match resp.text().await {
+    let text = match limit::text(resp, MAX_ANSWER).await {
         Ok(t) => t,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
@@ -884,7 +894,7 @@ async fn hls_sub_handler(
         Ok(u) => u,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid UTF-8 in url"),
     };
-    if !address::is_stream(&real_url) {
+    if !takes(&real_url) {
         return not_a_stream();
     }
 
@@ -899,7 +909,7 @@ async fn hls_sub_handler(
     if resp.status() != StatusCode::OK {
         return error_response(resp.status(), "failed to fetch HLS sub-playlist");
     }
-    let text = match resp.text().await {
+    let text = match limit::text(resp, MAX_ANSWER).await {
         Ok(t) => t,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
@@ -961,7 +971,7 @@ async fn proxy_segment_handler(
         final_url.push_str(query);
     }
 
-    if !address::is_stream(&final_url) {
+    if !takes(&final_url) {
         return not_a_stream();
     }
     r.proxy_segment(&headers, &final_url).await
@@ -1036,6 +1046,15 @@ impl YtdlResolver {
         format!("{}/{}", base.trim_end_matches('/'), &url[idx..])
     }
 
+    /// Takes the segment base that a manifest names, if it is one of the stream servers.
+    fn set_current_baseurl(&self, video_id: &str, base: &str) -> bool {
+        let taken = takes(base);
+        if taken {
+            self.current_baseurl.lock().insert(video_id.to_string(), base.to_string());
+        }
+        taken
+    }
+
     fn note_served_sq(&self, url: &str) {
         let sq = RE_SQ.captures(url)
             .and_then(|c| c.get(1))
@@ -1089,9 +1108,9 @@ impl YtdlResolver {
             if let Some(body) = self.fetch_manifest(&fresh).await {
                 let text = String::from_utf8_lossy(&body);
                 if let Some(caps) = RE_BASE_URL.captures(&text) {
-                    let base = caps[2].trim().to_string();
-                    self.current_baseurl.lock().insert(video_id.to_string(), base);
-                    println!("[radio] session refresh: BaseURL updated for {}", video_id);
+                    if self.set_current_baseurl(video_id, caps[2].trim()) {
+                        println!("[radio] session refresh: BaseURL updated for {}", video_id);
+                    }
                 }
             }
         }
@@ -1183,6 +1202,25 @@ impl YtdlResolver {
         None
     }
 
+    /// Takes the fetch that `rx` listens to out of the cache. Another one for the same
+    /// segment may have taken its place there and stays.
+    fn forget_fetch(&self, url: &str, rx: &watch::Receiver<SegmentStatus>) {
+        let mut cache = self.segment_cache.lock();
+        let same = cache.get(url).is_some_and(|entry| {
+            matches!(&entry.state, SegmentState::InFlight(entry_rx) if entry_rx.same_channel(rx))
+        });
+        if same {
+            cache.remove(url);
+        }
+    }
+
+    /// Those who wait are told last: they fetch the segment anew, and must not find
+    /// the failed fetch.
+    fn fetch_failed(&self, url: &str, tx: &watch::Sender<SegmentStatus>) {
+        self.forget_fetch(url, &tx.subscribe());
+        let _ = tx.send(SegmentStatus::Failed);
+    }
+
     /// The read-ahead comes with its upstream slot; the player, without one, gets its
     /// own here.
     async fn fetch_or_await_segment(
@@ -1247,13 +1285,7 @@ impl YtdlResolver {
                         return Ok(bytes);
                     }
                     println!("[ProxySegment] In-flight request failed. Removing from cache and retrying upstream fetch directly.");
-                    let mut cache = self.segment_cache.lock();
-                    let same = cache.get(url).is_some_and(|entry| {
-                        matches!(&entry.state, SegmentState::InFlight(entry_rx) if entry_rx.same_channel(&rx))
-                    });
-                    if same {
-                        cache.remove(url);
-                    }
+                    self.forget_fetch(url, &rx);
                 }
                 None => {
                     // Initialize in-flight state
@@ -1303,8 +1335,7 @@ impl YtdlResolver {
                             Ok(u) => u,
                             Err(e) => {
                                 println!("[ProxySegment] upstream send error: {}", e);
-                                let _ = tx.send(SegmentStatus::Failed);
-                                self.segment_cache.lock().remove(url);
+                                self.fetch_failed(url, &tx);
                                 return Err(e.to_string());
                             }
                         };
@@ -1351,10 +1382,9 @@ impl YtdlResolver {
                             }
                         }
                         if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
-                            let body_text = upstream.text().await.unwrap_or_else(|_| "failed to read body".to_string());
+                            let body_text = limit::error_text(upstream).await;
                             println!("[ProxySegment] upstream error body (after {attempt} retries): {}", body_text);
-                            let _ = tx.send(SegmentStatus::Failed);
-                            self.segment_cache.lock().remove(url);
+                            self.fetch_failed(url, &tx);
                             return Err(format!("upstream returned error status: {}", status));
                         }
 
@@ -1362,8 +1392,7 @@ impl YtdlResolver {
                             Ok(b) => break b,
                             Err(e) => {
                                 println!("[ProxySegment] upstream bytes read error: {}", e);
-                                let _ = tx.send(SegmentStatus::Failed);
-                                self.segment_cache.lock().remove(url);
+                                self.fetch_failed(url, &tx);
                                 return Err(e.to_string());
                             }
                         }
@@ -1396,14 +1425,18 @@ impl YtdlResolver {
 /// until the player's next request starts it again.
 async fn read_ahead_slot() -> Option<SemaphorePermit<'static>> {
     for _ in 0..200 {
-        if UPSTREAM_SEM.available_permits() > 1 {
-            if let Ok(slot) = UPSTREAM_SEM.try_acquire() {
-                return Some(slot);
-            }
+        if let Some(slot) = slot_beside_a_free_one(&UPSTREAM_SEM) {
+            return Some(slot);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     None
+}
+
+/// Takes two slots in one step and gives one back. Looking first and then taking one
+/// would let two stations take the last two.
+fn slot_beside_a_free_one(slots: &Semaphore) -> Option<SemaphorePermit<'_>> {
+    slots.try_acquire_many(2).ok()?.split(1)
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -1554,6 +1587,45 @@ mod tests {
         assert_eq!(*asked.lock(), ["/away"]);
     }
 
+    #[test]
+    fn only_stream_addresses_of_an_answer_are_kept() {
+        let good = "https://manifest.googlevideo.com/api/manifest/dash/id/a.1";
+        let kept = |url: &str| {
+            let (mut dash, mut hls) = (Some(url.to_string()), Some(url.to_string()));
+            let format = serde_json::json!({
+                "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 1, "url": url,
+                "hasVideo": false, "hasAudio": true, "isLive": false, "isHLS": false, "isDashMPD": false,
+            });
+            let mut formats = vec![serde_json::from_value::<VideoFormat>(format).unwrap()];
+            keep_streams([&mut dash, &mut hls], &mut formats);
+            [dash, hls, formats.pop().map(|format| format.url)]
+        };
+        assert_eq!(kept(good), [(); 3].map(|()| Some(good.to_string())));
+        for bad in ["", "http://manifest.googlevideo.com/a", "https://example.com/a", "http://127.0.0.1:1/a"] {
+            assert_eq!(kept(bad), [None, None, None], "{bad}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manifest_leads_segments_only_to_the_stream_servers() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let good = "https://rr1---sn-abc.googlevideo.com/videoplayback/id/a.1/";
+        for (video, base, kept) in [
+            ("one", good, Some(good.to_string())),
+            ("two", "http://127.0.0.1:1/", None),
+            ("three", "https://example.com/", None),
+        ] {
+            let manifest = format!("<MPD><BaseURL>{base}</BaseURL></MPD>");
+            let app = Router::new().fallback(move || async move { manifest });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            resolver.live_dash.lock().insert(video.to_string(), server);
+            assert_eq!(resolver.serve_live_manifest(video).await.status(), StatusCode::OK);
+            assert_eq!(resolver.current_baseurl.lock().get(video).cloned(), kept, "{base}");
+        }
+    }
+
     /// The player asks for the next segment within moments of the first one, so the
     /// segments it needs first have to come first.
     #[tokio::test(flavor = "multi_thread")]
@@ -1607,12 +1679,55 @@ mod tests {
     }
 
     #[test]
+    fn the_read_ahead_never_takes_the_last_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // With two slots, no more than one may ever be in use.
+        let (slots, used, taken) = (Semaphore::new(2), AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        if let Some(slot) = slot_beside_a_free_one(&slots) {
+                            assert_eq!(used.fetch_add(1, Ordering::SeqCst), 0);
+                            taken.fetch_add(1, Ordering::SeqCst);
+                            used.fetch_sub(1, Ordering::SeqCst);
+                            drop(slot);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(taken.into_inner() > 0);
+        assert_eq!(slots.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_takes_only_itself_out_of_the_cache() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let in_flight = |rx: &watch::Receiver<SegmentStatus>| SegmentEntry {
+            state: SegmentState::InFlight(rx.clone()),
+            at: Instant::now(),
+        };
+        let (failed, waiting) = watch::channel(SegmentStatus::Pending);
+        let (_newer, newer) = watch::channel(SegmentStatus::Pending);
+
+        resolver.segment_cache.lock().insert("a".into(), in_flight(&waiting));
+        resolver.fetch_failed("a", &failed);
+        assert!(!resolver.segment_cache.lock().contains_key("a"));
+        assert!(matches!(&*waiting.borrow(), SegmentStatus::Failed));
+
+        resolver.segment_cache.lock().insert("a".into(), in_flight(&newer));
+        resolver.fetch_failed("a", &failed);
+        assert!(resolver.segment_cache.lock().contains_key("a"));
+    }
+
+    #[test]
     #[ignore]
     fn test_fetch_segment() {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let _resolver = YtdlResolver::new(tokio::runtime::Handle::current()).unwrap();
-            let video = Video::new("X4VbdwhkE10").unwrap();
+            let video = Video::new("4xDzrJKXOOY").unwrap();
             let info = video.get_info().await.unwrap();
             println!("Parsed DASH Manifest URL: {:?}", info.dash_manifest_url);
             println!("Parsed HLS Manifest URL: {:?}", info.hls_manifest_url);
@@ -1724,7 +1839,7 @@ mod tests {
     fn dump_formats() {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let video = Video::new("X4VbdwhkE10").unwrap();
+            let video = Video::new("4xDzrJKXOOY").unwrap();
             match video.get_info().await {
                 Ok(info) => {
                     eprintln!("dash={:?} hls={:?} formats={}", info.dash_manifest_url.as_ref(), info.hls_manifest_url.as_ref(), info.formats.len());
@@ -1838,8 +1953,7 @@ mod tests {
     #[ignore = "network: live YouTube extraction; hardcoded live id rotates"]
     async fn test_print_staticized_manifest() {
         let resolver = YtdlResolver::new(tokio::runtime::Handle::current()).unwrap();
-        // A LOFI Girl-style live id (rotates over time; jfKfPfyJRdk ended 2026-05).
-        let track = resolver.resolve("X4VbdwhkE10", true).await.unwrap();
+        let track = resolver.resolve("4xDzrJKXOOY", true).await.unwrap();
         println!("Resolved track URL: {}", track.url);
 
         let client = reqwest::Client::new();

@@ -22,6 +22,16 @@ pub async fn body(mut answer: reqwest::Response, max: usize) -> Result<Bytes> {
     Ok(body.freeze())
 }
 
+/// The body of `answer` as text; see [`body`].
+pub async fn text(answer: reqwest::Response, max: usize) -> Result<String> {
+    Ok(String::from_utf8_lossy(&body(answer, max).await?).into_owned())
+}
+
+/// What a server says about an error, which may be a whole page.
+pub async fn error_text(answer: reqwest::Response) -> String {
+    text(answer, 64 * 1024).await.unwrap_or_else(|_| "failed to read body".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,5 +54,12 @@ mod tests {
             let error = body(answer(parts), 5).await.unwrap_err().0;
             assert!(error.contains("larger than 5 bytes"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_error_page_is_read_up_to_a_limit() {
+        assert_eq!(error_text(answer(&["not ", "found"])).await, "not found");
+        let page: &'static str = "x".repeat(64 * 1024 + 1).leak();
+        assert_eq!(error_text(answer(&[page])).await, "failed to read body");
     }
 }

@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::collections::HashSet;
 use once_cell::sync::Lazy;
+use regex::Regex;
 
 use gstreamer as gst;
 use gst::prelude::*;
@@ -223,8 +224,7 @@ fn setup_user_agent_injection(element: &gst::Element) {
 impl Player for LinuxPlayer {
     fn play(&self, url: &str) -> Result<()> {
         let s = &self.shared;
-        // Only the end: the start of a proxy address holds its key.
-        println!("[play] (re)start pipeline → {}", url.rsplit('/').next().unwrap_or_default());
+        println!("[play] (re)start pipeline → {}", with_short_addresses(url));
         // Stop previous playback.
         let _ = s.playbin.set_state(gst::State::Ready);
         s.playbin.set_property("uri", url);
@@ -453,13 +453,22 @@ fn stall_should_fire(fill_done: bool, progressed: bool, fired: bool, elapsed: Du
     fill_done && !progressed && !fired && elapsed >= STALL_TIMEOUT
 }
 
+/// `text` with only the end of each address in it, for the log: the start of a proxy
+/// address holds its key.
+fn with_short_addresses(text: &str) -> std::borrow::Cow<'_, str> {
+    static START: Lazy<Regex> = Lazy::new(|| Regex::new(r"https?://\S*/").unwrap());
+    START.replace_all(text, "")
+}
+
 /// Dispatches one GStreamer bus message (Go `handleBusMessage`).
 fn handle_message(shared: &Arc<Shared>, msg: &gst::Message) {
     use gst::MessageView;
     match msg.view() {
         MessageView::Error(err) => {
+            let debug = err.debug();
             println!("[gst-bus] ERROR: {} | src={:?} | debug={:?}",
-                err.error(), msg.src().map(|s| s.name()), err.debug());
+                err.error(), msg.src().map(|s| s.name()),
+                with_short_addresses(debug.as_deref().unwrap_or_default()));
             shared.send(Event::error("", err.error().to_string()));
         }
         MessageView::Eos(_) => {
@@ -565,6 +574,21 @@ fn handle_state_changed(shared: &Arc<Shared>, new_state: gst::State, pending: gs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_shows_only_the_end_of_an_address() {
+        for (text, short) in [
+            ("http://127.0.0.1:4000/0a1b/dash?id=abc", "dash?id=abc"),
+            ("http://127.0.0.1:4000/0a1b/proxy_segment/6874/sq/7/lmt/8", "8"),
+            (
+                "Not Found (404), URL: http://127.0.0.1:4000/0a1b/dash?id=abc, Redirect to: http://127.0.0.1:4000/0a1b/x",
+                "Not Found (404), URL: dash?id=abc, Redirect to: x",
+            ),
+            ("gstbasesrc.c(3187): streaming stopped, reason error (-5)", "gstbasesrc.c(3187): streaming stopped, reason error (-5)"),
+        ] {
+            assert_eq!(with_short_addresses(text), short);
+        }
+    }
 
     // Headless validation harness for the live-stream periodic buffering fix.
     // Drives the REAL pipeline config (playbin, audio+soft-volume, managed preroll
