@@ -221,8 +221,9 @@ fn bar_docks_reserves_its_space_and_gives_it_back() {
     assert_eq!(rect_of(hwnd), docked, "the bar left its place");
     assert_eq!(primary().1 .1, docked.3, "the reserved space changed");
 
-    // Closing it quits the app and frees the space.
-    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+    // Asked to close, as the uninstaller does it, the app quits and frees the space.
+    let asked = Command::new("taskkill").args(["/PID", &app.child.id().to_string()]).status().unwrap();
+    assert!(asked.success(), "{asked}");
     wait_for("the app quit", || {
         let status = app.child.try_wait().unwrap();
         (status.is_some_and(|s| s.success()), format!("{status:?}"))

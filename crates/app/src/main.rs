@@ -416,6 +416,7 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
     // wire the tray / brand "Check for updates" action to the off-thread check.
     updater::init(w.as_weak());
     backend.on_check_for_updates(updater::check_now);
+    updater::show_failed_update();
 
     // Startup-fixed counts + initial feature visibility from the loaded config.
     let g = w.global::<ClaudeBar>();

@@ -91,9 +91,13 @@ Function .onInit
    # An update goes to the folder of the installed version, unless /D= names one.
    # Not by InstallDirRegKey: that reads the 32-bit registry view, and the
    # uninstall key is in the 64-bit one.
-   # A /D= that names the default folder looks the same as none, so there the
-   # folder of the installed version wins.
-   ${If} $INSTDIR == "$PROGRAMFILES64\${INFO_COMPANYNAME}"
+   # A /D= that names the default folder looks the same as none. The app's own
+   # update adds /THISFOLDER, so a copy that runs there is the one updated.
+   ${GetParameters} $0
+   ClearErrors
+   ${GetOptions} $0 "/THISFOLDER" $1
+   ${If} ${Errors}
+   ${AndIf} $INSTDIR == "$PROGRAMFILES64\${INFO_COMPANYNAME}"
       ReadRegStr $0 HKLM64 "${UNINST_KEY}" "DisplayIcon" # The program's full path.
       ${If} $0 != ""
       ${AndIf} ${FileExists} "$0"
@@ -113,6 +117,7 @@ Section
     # app has ended. By default a silent File then skips it and the installer still
     # ends with 0, so an update that changed nothing looks like a good one.
     SetOverwrite try
+    SetFileAttributes "$INSTDIR\${PRODUCT_EXECUTABLE}" NORMAL # "try" does not write a read-only file.
     StrCpy $1 0
     ${Do}
         ClearErrors
@@ -149,6 +154,40 @@ SectionEnd
 Section "uninstall"
     !insertmacro wails.setShellContext
 
+    # Windows cannot delete a program that runs. Asked to close, the app gives its
+    # strip of the screen back and takes its tray icon away. What still runs after
+    # that is ended.
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "${PRODUCT_EXECUTABLE}"'
+    Pop $0
+    ${If} $0 == 0
+        Sleep 3000
+    ${EndIf}
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXECUTABLE}"'
+    Pop $0
+
+    # First of all, so that a program that cannot be deleted keeps its uninstaller
+    # and its place in the list of installed apps.
+    # Only what the installer put there goes: the user may have chosen a folder that
+    # holds other files.
+    SetFileAttributes "$INSTDIR\${PRODUCT_EXECUTABLE}" NORMAL
+    StrCpy $1 0
+    ${Do}
+        ClearErrors
+        Delete "$INSTDIR\${PRODUCT_EXECUTABLE}"
+        ${IfNot} ${Errors}
+            ${ExitDo}
+        ${EndIf}
+        IntOp $1 $1 + 1
+        ${If} $1 < 20
+            Sleep 500
+        ${Else}
+            MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$INSTDIR\${PRODUCT_EXECUTABLE} cannot be deleted. Close ${INFO_PRODUCTNAME} and try again." /SD IDCANCEL IDRETRY retry
+            SetErrorLevel 2
+            Abort "$INSTDIR\${PRODUCT_EXECUTABLE} cannot be deleted."
+            retry:
+        ${EndIf}
+    ${Loop}
+
     !insertmacro configureStatusline uninstall
 
     # "Start on login" in the tray menu writes this value; it would point to a missing file.
@@ -162,9 +201,7 @@ Section "uninstall"
     !insertmacro wails.unassociateFiles
     !insertmacro wails.unassociateCustomProtocols
 
-    # Only what the installer put there: the user may have chosen a folder that
-    # holds other files. RMDir without /r removes the folder only when it is empty.
-    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}"
+    # RMDir without /r removes the folder only when it is empty.
     !insertmacro wails.deleteUninstaller
     RMDir "$INSTDIR"
 SectionEnd
