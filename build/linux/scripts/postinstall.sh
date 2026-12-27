@@ -1,13 +1,12 @@
 #!/bin/sh
 # postinstall — runs as root after dpkg/rpm places files.
 # Configures the Claude statusline for the invoking user via $SUDO_USER.
-# AppImage installs use a separate first-run check inside the app.
 
 set -u
 
 if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = "root" ]; then
     echo "ClawdPanel postinstall: SUDO_USER not set; skipping statusline configuration."
-    echo "  Run \`clawdpanel --configure-statusline\` manually after first launch."
+    echo "  To set it by hand, see 'How live usage capture works' in the README."
     exit 0
 fi
 
@@ -25,11 +24,10 @@ if [ -z "$PYTHON" ]; then
     exit 0
 fi
 
-sudo -u "$TARGET_USER" "$PYTHON" - "$SETTINGS_PATH" install <<'PYEOF'
+sudo -u "$TARGET_USER" "$PYTHON" - "$SETTINGS_PATH" <<'PYEOF'
 import json, os, sys, tempfile
 
 path = sys.argv[1]
-mode = sys.argv[2]
 
 STATUSLINE_CMD = (
     "node -e \"const fs=require('fs');const p=require('path');const os=require('os');"
@@ -43,7 +41,7 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 settings = {}
 if os.path.exists(path):
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = f.read().strip()
             settings = json.loads(data) if data else {}
         if not isinstance(settings, dict):
@@ -53,23 +51,28 @@ if os.path.exists(path):
         print(f"ClawdPanel: {path} is not valid JSON ({e}); skipping.", file=sys.stderr)
         sys.exit(0)
 
-if mode == "install":
-    # "statusLine" is the key Claude Code actually reads; older installs wrote
-    # the nonexistent "statuslineCommand" (cleaned up on both paths).
+before = dict(settings)
+
+status_line = settings.get("statusLine")
+if status_line is None:
     settings["statusLine"] = {"type": "command", "command": STATUSLINE_CMD}
-    settings.pop("statuslineCommand", None)
-elif mode == "uninstall":
-    sl = settings.get("statusLine")
-    if isinstance(sl, dict) and "rate_limits.json" in str(sl.get("command", "")):
-        settings.pop("statusLine", None)
-    settings.pop("statuslineCommand", None)
+elif not (isinstance(status_line, dict) and status_line.get("command") == STATUSLINE_CMD):
+    print(f"ClawdPanel: {path} has a status line of your own; it is left as it is.")
+    print("  To capture usage with it, see 'How live usage capture works' in the README.")
+
+# Old versions wrote the command under this key, which Claude Code never read.
+if settings.get("statuslineCommand") == STATUSLINE_CMD:
+    del settings["statuslineCommand"]
+
+if settings == before:
+    sys.exit(0)
 
 tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.", suffix=".tmp")
 try:
     with os.fdopen(tmp_fd, "w") as f:
         json.dump(settings, f, indent=2)
     os.replace(tmp_path, path)
-    print(f"ClawdPanel: statusline {mode} complete ({path})")
+    print(f"ClawdPanel: settings updated ({path})")
 except Exception:
     try:
         os.unlink(tmp_path)

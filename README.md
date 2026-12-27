@@ -72,7 +72,7 @@ Download from the [Releases](../../releases/latest) page:
 | Fedora / RHEL | `clawdpanel-*.x86_64.rpm` | `sudo dnf install ./clawdpanel-*.x86_64.rpm` |
 | Any Linux (portable) | `ClawdPanel-x86_64.AppImage` | `chmod +x ClawdPanel-x86_64.AppImage && ./ClawdPanel-x86_64.AppImage` |
 
-Installers wire up Claude Code's `statuslineCommand` automatically and clean it up on uninstall — no terminal commands needed. AppImage users get a one-time first-run prompt instead.
+Installers set Claude Code's `statusLine` when you have none and remove it on uninstall. A status line of your own is never changed. With the AppImage, set it by hand: see [How live usage capture works](#live-usage-capture).
 
 <details>
 <summary><strong>First-launch security warnings (unsigned v2)</strong></summary>
@@ -205,7 +205,7 @@ Dynamic and static `OFFLINE` indicators are translated globally into a lavender 
 ```
 Anthropic  GET /api/oauth/usage        Claude Code (CLI)
    (direct, bypasses any proxy)               │
-       │                                       │  statuslineCommand hook
+       │                                       │  statusLine hook
        │  OAuth token from .credentials.json   ▼
        │                              ~/.claude/rate_limits.json   ←  written every prompt
        │                                       │  (fallback when the direct fetch is unavailable)
@@ -266,16 +266,21 @@ Auto-created on first run:
 | `theme` | `claude`, `fallout`, `amber`, `matrix`, `dracula` |
 | `appBarMode` | Reserve screen space (Windows / Linux X11 only) |
 
-<details>
+<details id="live-usage-capture">
 <summary><strong>How live usage capture works</strong></summary>
 
-ClawdPanel reads `~/.claude/rate_limits.json`, populated by Claude Code's `statuslineCommand` hook. Installers set this hook automatically and clear it on uninstall by editing `~/.claude/settings.json` (only the `statuslineCommand` key — other keys are preserved).
+ClawdPanel reads `rate_limits.json` in the default Claude folder (`.claude` in your home folder), which a Claude Code status line command writes. Installers add that command to `settings.json` in the same folder only when it has no `statusLine`, and uninstall removes only that command. Other keys are preserved.
 
-If you built from source or are using the AppImage and want to configure manually:
+If you built from source or use the AppImage, add this to that `settings.json`:
 
-```bash
-claude config set statuslineCommand "node -e \"const fs=require('fs');const p=require('path');const os=require('os');const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);fs.writeFileSync(p.join(os.homedir(),'.claude','rate_limits.json'),JSON.stringify({...parsed,captured_at:Date.now()}))}\""
+```json
+"statusLine": {
+  "type": "command",
+  "command": "node -e \"const fs=require('fs');const p=require('path');const os=require('os');const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);fs.writeFileSync(p.join(os.homedir(),'.claude','rate_limits.json'),JSON.stringify({...parsed,captured_at:Date.now()}))}\""
+}
 ```
+
+If you have a status line of your own, let its command also save the JSON it gets on stdin to that file, with `captured_at` (milliseconds since 1970) added.
 
 Every Claude prompt then writes a tiny JSON payload to `rate_limits.json`, which ClawdPanel picks up instantly.
 
