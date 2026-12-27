@@ -744,6 +744,12 @@ fn spawn_bar_engine(
                         (a.path.clone(), a.name.clone())
                     };
                     let bar = clawdpanel_claude_core::load_bar_data(&path, &name).await;
+                    let live = bar.live.clone().map(|usage| (path, usage));
+                    let before =
+                        std::mem::replace(&mut *shared_data.live.lock().unwrap(), live.clone());
+                    if before != live {
+                        shared_data.accounts_changed.notify_one();
+                    }
                     let features = shared_data.features.lock().unwrap().clone();
                     let hourly_gate = bar.hourly_percent >= 0.0;
                     shared_data.hourly_gate.store(hourly_gate, Ordering::Relaxed);
@@ -764,8 +770,9 @@ fn spawn_bar_engine(
                 }
             });
 
-            // Row of all accounts: files only, so it never waits on the network
-            // and a switched or edited account shows at once.
+            // Row of all accounts: files, and what the data path has already fetched
+            // for the active one. It never waits on the network, so a switched or
+            // edited account shows at once.
             let accounts_weak = weak.clone();
             let shared_accounts = shared.clone();
             let accounts = tokio::spawn(async move {
@@ -779,10 +786,15 @@ fn spawn_bar_engine(
                     }
                     let (folders, active) = shared_accounts.accounts.lock().unwrap().clone();
                     let ids = logins.of(folders.iter().map(|f| f.path.as_path()));
+                    let live = shared_accounts.live.lock().unwrap().clone();
+                    let live = live.filter(|(path, _)| {
+                        folders.get(active).is_some_and(|f| f.path == *path)
+                    });
                     let rows = clawdpanel_claude_core::read_accounts(
                         &folders,
                         &ids,
                         active,
+                        live.as_ref().map(|(_, usage)| usage),
                         std::time::SystemTime::now().into(),
                     );
                     let w = accounts_weak.clone();

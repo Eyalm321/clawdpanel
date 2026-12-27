@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use clawdpanel_claude_core::{config, AccountFolder};
+use clawdpanel_claude_core::{config, AccountFolder, ApiUsage};
 use clawdpanel_types::{Config, Features};
 use clawdpanel_ui::{
     bar, BarWindow, ClaudeBar, Settings, SettingsAccount, SettingsFeatures, SettingsParseResult,
@@ -40,6 +40,9 @@ pub struct Shared {
     /// accounts; `accounts_changed` wakes its reader.
     pub accounts: Mutex<(Vec<AccountFolder>, usize)>,
     pub accounts_changed: tokio::sync::Notify,
+    /// The numbers last fetched for the active account, with the folder they
+    /// belong to: after a switch they are the old account's until the next fetch.
+    pub live: Mutex<Option<(PathBuf, ApiUsage)>>,
     pub features: Mutex<Features>,
     /// Last-known data gate for the 5H segment (`hourly_percent >= 0`), so a
     /// feature toggle on the UI thread can recompute separators without waiting
@@ -74,6 +77,7 @@ impl UiState {
                 active: Mutex::new(active),
                 accounts: Mutex::new(accounts),
                 accounts_changed: tokio::sync::Notify::new(),
+                live: Mutex::new(None),
                 features: Mutex::new(features),
                 hourly_gate: AtomicBool::new(false),
             }),

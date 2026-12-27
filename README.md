@@ -189,7 +189,7 @@ Embedded YouTube audio stream — no browser windows needed.
 With two or more logins set up, the account part of the bar becomes a row: name, weekly usage and 5-hour usage, each with the time to its reset. Click an account to switch to it.
 
 - **Shared logins**: folders signed in to the same login share one limit, so they are one entry, marked `×2`.
-- **Old numbers**: each entry comes from the last `rate_limits.json` its folder wrote. From one hour on it is pale and tells its age (`9H OLD`). A window that has ended since then shows `---`.
+- **Old numbers**: the active account shows the numbers ClawdPanel fetches for it anyway. Every other entry comes from the last `rate_limits.json` its folder wrote. From one hour on it is pale and tells its age (`9H OLD`). A window that has ended since then shows `---`.
 - **Narrow screens**: the row shortens itself and never moves the radio, monitor, theme and pin controls. The meters go first, then the model and BUSY/IDLE, then the ends of long names, and only then reset times.
 
 Each account needs its own capture: see [how live usage capture works](#%EF%B8%8F-configuration).
@@ -231,7 +231,7 @@ fallback when the direct fetch is unavailable (offline, expired token). Set
 
 **Privacy:** to count a shared login once, ClawdPanel reads one id (`oauthAccount.accountUuid`)
 from each configured account's `.claude.json`. It keeps the id in memory only and never logs,
-stores or sends it. The row of all accounts makes no network request.
+stores or sends it. The row of all accounts makes no network request of its own.
 
 ---
 

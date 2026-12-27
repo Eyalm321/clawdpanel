@@ -61,6 +61,7 @@ where
     let sessions = reader::read_sessions(account_path);
     let notifs = reader::read_notifications(account_path);
     let mut api_usage = api::read_usage(account_path);
+    let mut fetched = None;
 
     // Prefer authoritative usage fetched straight from Anthropic. It bypasses any
     // ANTHROPIC_BASE_URL proxy, which typically doesn't relay /api/oauth/usage and
@@ -81,13 +82,14 @@ where
                             live.model_id = file.model_id.clone();
                         }
                     }
+                    fetched = Some(live.clone());
                     api_usage = Some(live);
                 }
             }
         }
     }
 
-    compute::compute_bar_data(
+    let mut bar = compute::compute_bar_data(
         account_name,
         sc.as_ref(),
         creds.as_ref(),
@@ -95,7 +97,9 @@ where
         notifs.as_ref(),
         api_usage.as_ref(),
         now,
-    )
+    );
+    bar.live = fetched;
+    bar
 }
 
 /// Returns the computed active status (BUSY / IDLE / OFFLINE) for the account.

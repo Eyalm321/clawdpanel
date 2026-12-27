@@ -1,8 +1,9 @@
 //! The usage of every configured account side by side.
 //!
-//! All numbers come from each folder's captured `rate_limits.json`, so an account
-//! nobody uses shows its last capture together with that capture's age. Folders
-//! signed in to the same login share one limit and are merged into one row.
+//! The numbers come from each folder's captured `rate_limits.json`, so an account
+//! nobody uses shows its last capture together with that capture's age. Only the
+//! active account shows newer ones: those the bar has already fetched for it.
+//! Folders signed in to the same login share one limit and are merged into one row.
 
 use crate::api::{read_capture, ApiUsage};
 use crate::compute::format_duration;
@@ -45,25 +46,29 @@ pub struct AccountUsage {
 }
 
 /// Reads every folder's capture and merges the folders that share a login.
-/// `logins[i]` belongs to `folders[i]`.
+/// `logins[i]` belongs to `folders[i]`, and `live` to the active folder.
 pub fn read_accounts(
     folders: &[AccountFolder],
     logins: &[Option<LoginId>],
     active: usize,
+    live: Option<&ApiUsage>,
     now: DateTime<Utc>,
 ) -> Vec<AccountUsage> {
     group_folders(folders, logins)
         .into_iter()
         .map(|members| {
-            let newest = members
-                .iter()
-                .filter_map(|&i| read_capture(&folders[i].path))
-                .max_by_key(|c| c.captured_at);
-            let (usage, captured_at) = match newest {
-                Some(c) => (c.usage, c.captured_at),
-                None => (ApiUsage::unavailable(), None),
-            };
             let at = members.iter().position(|&i| i == active);
+            let newest = || {
+                members
+                    .iter()
+                    .filter_map(|&i| read_capture(&folders[i].path))
+                    .max_by_key(|c| c.captured_at)
+            };
+            let (usage, captured_at) = match live.filter(|_| at.is_some()) {
+                Some(live) => (live.clone(), None),
+                None => newest()
+                    .map_or((ApiUsage::unavailable(), None), |c| (c.usage, c.captured_at)),
+            };
             AccountUsage {
                 name: folders[at.map_or(members[0], |p| members[p])].name.clone(),
                 folders: members.len(),
@@ -144,7 +149,7 @@ mod tests {
         let dir = TestDir::new();
         let f = [folder(dir.path(), "work", Duration::minutes(10), 40.0)];
         assert_eq!(
-            read_accounts(&f, &[None], 0, now()),
+            read_accounts(&f, &[None], 0, None, now()),
             vec![AccountUsage {
                 name: "work".into(),
                 folders: 1,
@@ -161,7 +166,7 @@ mod tests {
     fn old_capture_drops_the_ended_window_and_tells_its_age() {
         let dir = TestDir::new();
         let f = [folder(dir.path(), "spare", Duration::hours(9), 40.0)];
-        let row = read_accounts(&f, &[None], 0, now()).remove(0);
+        let row = read_accounts(&f, &[None], 0, None, now()).remove(0);
         assert!(row.weekly.is_some());
         assert_eq!(row.hourly, None);
         assert_eq!(row.age, "9H OLD");
@@ -175,7 +180,7 @@ mod tests {
             AccountFolder { name: "none".into(), path: dir.path().join("none") },
             AccountFolder { name: "broken".into(), path: dir.path().into() },
         ];
-        for row in read_accounts(&f, &[None, None], 0, now()) {
+        for row in read_accounts(&f, &[None, None], 0, None, now()) {
             assert_eq!((row.weekly, row.hourly, row.age.as_str()), (None, None, ""));
         }
     }
@@ -185,7 +190,7 @@ mod tests {
         let dir = TestDir::new();
         std::fs::write(dir.path().join("rate_limits.json"), r#"{"seven_day":{"used_percentage":50}}"#).unwrap();
         let f = [AccountFolder { name: "a".into(), path: dir.path().into() }];
-        let row = read_accounts(&f, &[None], 0, Utc::now() + Duration::hours(50)).remove(0);
+        let row = read_accounts(&f, &[None], 0, None, Utc::now() + Duration::hours(50)).remove(0);
         assert_eq!(row.age, "2D OLD");
         assert_eq!(row.weekly, Some(UsageWindow { percent: 0.5, reset_in: String::new() }));
     }
@@ -200,7 +205,7 @@ mod tests {
         ];
         let logins = [LoginId::new("one"), LoginId::new("two"), LoginId::new("one")];
 
-        let rows = read_accounts(&f, &logins, 1, now());
+        let rows = read_accounts(&f, &logins, 1, None, now());
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].name.as_str(), rows[0].folders, rows[0].active), ("work", 2, false));
         assert_eq!(rows[0].weekly.as_ref().unwrap().percent, 0.5);
@@ -208,8 +213,29 @@ mod tests {
 
         // With its second folder active the row takes that name, and a click
         // goes on to the other folder.
-        let rows = read_accounts(&f, &logins, 2, now());
+        let rows = read_accounts(&f, &logins, 2, None, now());
         assert_eq!((rows[0].name.as_str(), rows[0].active, rows[0].select), ("work-2", true, 0));
+    }
+
+    #[test]
+    fn only_the_active_account_shows_the_fetched_numbers() {
+        let dir = TestDir::new();
+        let f = [
+            folder(dir.path(), "work", Duration::hours(9), 25.0),
+            folder(dir.path(), "home", Duration::hours(9), 61.0),
+        ];
+        let live = ApiUsage {
+            weekly_percent: 0.3,
+            hourly_percent: 0.1,
+            hourly_reset_at: Some(now() + Duration::hours(2)),
+            ..ApiUsage::unavailable()
+        };
+
+        let rows = read_accounts(&f, &[None, None], 0, Some(&live), now());
+        assert_eq!(rows[0].weekly, Some(UsageWindow { percent: 0.3, reset_in: String::new() }));
+        assert_eq!(rows[0].hourly, Some(UsageWindow { percent: 0.1, reset_in: "2H 0M".into() }));
+        assert_eq!(rows[0].age, "");
+        assert_eq!((rows[1].weekly.as_ref().unwrap().percent, rows[1].age.as_str()), (0.61, "9H OLD"));
     }
 
     #[test]
