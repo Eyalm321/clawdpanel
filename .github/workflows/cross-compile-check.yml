@@ -44,3 +44,20 @@ jobs:
 
       - name: Cargo Test
         run: cargo test --workspace
+
+  # Starts the real bar on a Windows desktop and checks that it docks.
+  windows-dock:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+
+      - name: Platform tests
+        run: cargo test -p clawdpanel-platform-shell
+
+      - name: Docking test
+        run: cargo test -p clawdpanel-app --test windows_dock -- --nocapture
