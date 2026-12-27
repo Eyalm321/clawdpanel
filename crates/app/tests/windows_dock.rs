@@ -169,6 +169,17 @@ fn bar_docks_reserves_its_space_and_gives_it_back() {
         (r == docked, format!("{r:?}"))
     });
 
+    // A second start leaves the screen to the bar that is there.
+    let mut second = App::start("second", true);
+    wait_for("the second start quit", || {
+        assert!(second.bar().is_none(), "a second bar");
+        let status = second.child.try_wait().unwrap();
+        (status.is_some_and(|s| s.success()), format!("{status:?}"))
+    });
+    drop(second);
+    assert_eq!(rect_of(hwnd), docked, "the bar left its place");
+    assert_eq!(primary().1 .1, docked.3, "the reserved space changed");
+
     // Closing it quits the app and frees the space.
     unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
     wait_for("the app quit", || {
