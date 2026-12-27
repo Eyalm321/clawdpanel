@@ -59,5 +59,5 @@ jobs:
       - name: Platform tests
         run: cargo test -p clawdpanel-platform-shell
 
-      - name: Docking test
-        run: cargo test -p clawdpanel-app --test windows_dock -- --nocapture
+      - name: App tests, docking included
+        run: cargo test -p clawdpanel-app -- --nocapture
