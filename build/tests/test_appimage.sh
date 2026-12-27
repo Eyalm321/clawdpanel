@@ -1,5 +1,5 @@
 #!/bin/sh
-# Starts an AppImage as a user does and waits until the window of the bar is there.
+# Starts an AppImage as a user does and waits until the window of the bar is visible.
 # Needs a screen (xvfb-run gives one) and xwininfo.
 #
 #   xvfb-run -a sh build/tests/test_appimage.sh dist/ClawdPanel-x86_64.AppImage
@@ -39,15 +39,17 @@ HOME="$DIR/home" XDG_CONFIG_HOME="$DIR/config" XDG_RUNTIME_DIR="$DIR/run" \
 PID=$!
 
 i=0
-until xwininfo -name ClawdPanel >"$DIR/window" 2>/dev/null; do
-  kill -0 "$PID" 2>/dev/null || fail "it ended before its window was there"
+# A window can exist without being shown, so its state counts too.
+until xwininfo -name ClawdPanel >"$DIR/window" 2>/dev/null &&
+  grep -q "Map State: IsViewable" "$DIR/window"; do
+  kill -0 "$PID" 2>/dev/null || fail "it ended before its window was visible"
   i=$((i + 1))
-  [ "$i" -le "$SECONDS_TO_START" ] || fail "no window after $SECONDS_TO_START s"
+  [ "$i" -le "$SECONDS_TO_START" ] || fail "no visible window after $SECONDS_TO_START s"
   sleep 1
 done
 
 # The runtime turns into the program, so this is the program inside the mount.
-PROGRAM="$(readlink "/proc/$PID/exe")" || fail "it ended right after its window was there"
+PROGRAM="$(readlink "/proc/$PID/exe")" || fail "it ended right after its window was visible"
 case "$PROGRAM" in
   */.mount_*/usr/bin/clawdpanel) ;;
   *) fail "runs $PROGRAM, not the program in the AppImage" ;;
