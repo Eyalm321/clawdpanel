@@ -11,7 +11,10 @@
 //! is fully testable headless with a fake cursor + fake clock.
 
 pub mod autostart;
+#[cfg(not(windows))]
 mod monitor;
+#[cfg(windows)]
+mod monitor_windows;
 mod reveal;
 pub mod single_instance;
 pub mod updater;
@@ -23,12 +26,19 @@ pub mod tray;
 
 #[cfg(target_os = "linux")]
 mod window;
+#[cfg(windows)]
+mod window_windows;
 
+#[cfg(not(windows))]
 pub use monitor::get_monitors;
+#[cfg(windows)]
+pub use monitor_windows::{get_monitors, init_process};
 pub use reveal::{Controller, RunHandle};
 
 #[cfg(target_os = "linux")]
 pub use window::X11Window;
+#[cfg(windows)]
+pub use window_windows::{release_app_bar, WinWindow};
 
 /// The app-facing monitor descriptor + its docking geometry. Mirrors the Go
 /// `platform.MonitorInfo` field-for-field so the ported monitor/dock/reveal math
@@ -71,9 +81,15 @@ pub fn width_px(m: &MonitorInfo) -> i32 {
     }
 }
 
+/// The bar's height in physical pixels on `m`, from its height at 100% scaling.
+pub fn bar_height_px(m: &MonitorInfo, height: i32) -> i32 {
+    (height as f64 * m.dpi_scale.max(1.0)).round() as i32
+}
+
 /// The narrow set of OS window operations the reveal machine needs. The
-/// production adapter ([`X11Window`] on Linux) binds a single window handle and
-/// forwards to the platform layer; tests inject a fake to assert slide positions
+/// production adapter (`X11Window` on Linux, `WinWindow` on Windows) binds a
+/// single window handle and forwards to the platform layer; tests inject a fake
+/// to assert slide positions
 /// and exercise generation/cancellation without a real OS window. Methods that
 /// don't take a handle (cursor/predicates) are on the seam too so the fake
 /// controls every input regardless of the host OS the test runs on.
@@ -89,4 +105,15 @@ pub trait WindowOps: Send + Sync {
     fn full_screen_active(&self, mon: &MonitorInfo) -> bool;
     fn is_hovered(&self) -> bool;
     fn auto_hide_supported(&self) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_height_follows_the_display_scale() {
+        let at = |dpi_scale| bar_height_px(&MonitorInfo { dpi_scale, ..Default::default() }, 28);
+        assert_eq!([at(0.0), at(1.0), at(1.25), at(1.5), at(2.0)], [28, 28, 35, 42, 56]);
+    }
 }

@@ -12,6 +12,11 @@
 //! single-instance lock makes a second launch ping the running bar to re-reveal
 //! and exit.
 
+// A release build is a windowed app: without this Windows opens a console with it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod dock_windows;
 mod radio;
 mod settings;
 mod updater;
@@ -46,7 +51,10 @@ thread_local! {
 
 fn main() -> Result<(), slint::PlatformError> {
     // Force Slint to use the winit backend to ensure access to winit window functions.
-    std::env::set_var("SLINT_BACKEND", "winit");
+    // A value that already names it stays: `winit-software` draws without OpenGL.
+    if !std::env::var("SLINT_BACKEND").is_ok_and(|b| b.starts_with("winit")) {
+        std::env::set_var("SLINT_BACKEND", "winit");
+    }
 
     // Linux: run under XWayland even on Wayland sessions. Wayland gives apps no
     // way to self-position or stay always-on-top (GNOME/Mutter has no layer-shell
@@ -64,6 +72,10 @@ fn main() -> Result<(), slint::PlatformError> {
         std::env::set_var("WINIT_UNIX_BACKEND", "x11");
         std::env::remove_var("WAYLAND_DISPLAY");
     }
+
+    // Before the first monitor list is read.
+    #[cfg(windows)]
+    shell::init_process();
 
     // Single-instance: a second launch fails to take the lock, pings the running
     // instance (which re-reveals the bar) and exits. The reveal handler holds a
@@ -160,7 +172,9 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }).unwrap();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    dock_windows::start(&w, &ui, &reveal_slot);
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = &reveal_slot;
 
     wire_interactions(&w, &ui, reveal_slot.clone());
@@ -220,7 +234,10 @@ fn main() -> Result<(), slint::PlatformError> {
         t
     });
 
-    slint::run_event_loop_until_quit()
+    let result = slint::run_event_loop_until_quit();
+    #[cfg(windows)]
+    dock_windows::shutdown();
+    result
 }
 
 /// Wires the bar's UI→backend intents (the `Backend` global callbacks) and the
@@ -272,21 +289,12 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
         let ui = ui.clone();
         let weak = w.as_weak();
         backend.on_cycle_monitor(move |dir| {
-            let monitors_len = {
-                #[cfg(target_os = "linux")]
-                {
-                    shell::get_monitors().len()
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    1
-                }
-            };
+            let monitors_len = monitor_count();
             if monitors_len <= 1 {
                 return;
             }
             let current = ui.cfg.borrow().monitor;
-            let next = (current + dir).rem_euclid(monitors_len as i32);
+            let next = (current + dir).rem_euclid(monitors_len);
             if let Some(bar) = weak.upgrade() {
                 bar.global::<Backend>().invoke_set_monitor(next);
             }
@@ -307,6 +315,9 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
                 let _ = clawdpanel_claude_core::config::save(&cfg);
             }
             
+            #[cfg(windows)]
+            dock_windows::redock();
+
             // Access LINUX_SHELL to dock and update tray checked state
             #[cfg(target_os = "linux")]
             LINUX_SHELL.with(|cell| {
@@ -362,6 +373,8 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
                     ctrl.set_pinned(pinned);
                 }
             });
+            #[cfg(windows)]
+            dock_windows::redock();
             #[cfg(not(target_os = "linux"))]
             if let Some(ctrl) = _reveal_slot.lock().unwrap().as_ref() {
                 ctrl.set_pinned(pinned);
@@ -397,10 +410,10 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
     settings::apply_features_to_bar(w, &cfg.features, false);
 }
 
-/// Number of detected monitors (gates the monitor cycler arrows). X11-only;
-/// every other platform reports a single screen until its dock slice lands.
+/// Number of detected monitors (gates the monitor cycler arrows). macOS reports a
+/// single screen until its dock slice lands.
 fn monitor_count() -> i32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let n = shell::get_monitors().len() as i32;
         if n < 1 {
@@ -409,7 +422,7 @@ fn monitor_count() -> i32 {
             n
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         1
     }
