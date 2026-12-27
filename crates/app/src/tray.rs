@@ -93,7 +93,14 @@ pub fn start(
 
 /// Takes the icon away. Windows leaves it in the tray when the process just ends.
 pub fn stop() {
-    TRAY.with(|cell| cell.borrow_mut().take());
+    let Some((tray, timer)) = TRAY.with(|cell| cell.borrow_mut().take()) else {
+        return;
+    };
+    drop(timer);
+    // The icon goes with the last `Rc`. One held elsewhere, such as in a callback
+    // of the bar, would leave it behind; the docking test quits from the tray and
+    // fails on this.
+    debug_assert_eq!(Rc::strong_count(&tray), 1, "the tray icon is still held at quit");
 }
 
 /// Marks account `index` as the active one.
