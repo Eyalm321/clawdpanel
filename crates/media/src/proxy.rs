@@ -5,11 +5,20 @@
 //! unit-tested without touching the network.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+use crate::limit;
+
+/// About an hour of sound. A longer track is not kept: `/stream` hands it on as it
+/// plays.
+const MAX_CACHED_TRACK: i64 = 64 << 20;
+/// For one of the parts of a track, which a slow line may take minutes for.
+const PART_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Download tuning (Go constants). YouTube throttles a single connection to
 /// ~playback rate, so disjoint segments fetched concurrently multiply throughput
@@ -100,6 +109,13 @@ impl VideoCache {
         s.complete = true;
     }
 
+    /// Whether the download has ended, well or not.
+    #[cfg(test)]
+    pub fn is_over(&self) -> bool {
+        let s = self.state.lock();
+        s.complete || s.err
+    }
+
     /// Returns the buffer once the whole track is cached and no error occurred.
     /// (Go `completeSnapshot`.)
     pub fn complete_snapshot(&self) -> Option<(Bytes, i64, String)> {
@@ -174,6 +190,11 @@ pub async fn download_into(
         return;
     }
     log::info!("[Proxy] download_into: total size = {total}, content-type = {ctype}");
+    if total > MAX_CACHED_TRACK {
+        log::info!("[Proxy] download_into: too long to keep in memory");
+        vc.fail();
+        return;
+    }
 
     let mut segs = DL_SEGMENTS;
     if total / segs < DL_MIN_SEGMENT {
@@ -205,10 +226,7 @@ pub async fn download_into(
                 match next {
                     None => break,
                     Some(Ok(Ok((start, bytes)))) => {
-                        let end = start + bytes.len();
-                        if end <= buf.len() {
-                            buf[start..end].copy_from_slice(&bytes);
-                        }
+                        buf[start..start + bytes.len()].copy_from_slice(&bytes);
                     }
                     Some(_) => { failed = true; }
                 }
@@ -228,7 +246,7 @@ pub async fn download_into(
     vc.finish(buf.freeze(), total, ctype);
 }
 
-/// Fetches `[start, end]` via one ranged request. (Go `fetchSegment`.)
+/// Fetches `[start, end]`, all of it, via one ranged request. (Go `fetchSegment`.)
 async fn fetch_segment(
     client: &reqwest::Client,
     url: &str,
@@ -237,6 +255,7 @@ async fn fetch_segment(
 ) -> std::result::Result<Bytes, ()> {
     let res = client
         .get(url)
+        .timeout(PART_TIMEOUT)
         .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
         .header(reqwest::header::REFERER, "https://www.youtube.com/")
         .header(reqwest::header::ORIGIN, "https://www.youtube.com")
@@ -245,7 +264,7 @@ async fn fetch_segment(
     let resp = match res {
         Ok(r) => r,
         Err(e) => {
-            log::warn!("[Proxy] fetch_segment {start}-{end} failed to send: {e}");
+            log::warn!("[Proxy] fetch_segment {start}-{end} failed to send: {}", e.without_url());
             return Err(());
         }
     };
@@ -256,10 +275,15 @@ async fn fetch_segment(
         );
         return Err(());
     }
-    resp.bytes().await.map_err(|e| {
+    let size = (end - start + 1) as usize;
+    let part = limit::body(resp, size).await.map_err(|e| {
         log::warn!("[Proxy] fetch_segment {start}-{end} failed to read body: {e}");
-        
-    })
+    })?;
+    if part.len() < size {
+        log::warn!("[Proxy] fetch_segment {start}-{end}: only {} bytes came", part.len());
+        return Err(());
+    }
+    Ok(part)
 }
 
 /// Fetches the total length + content type with a 1-byte ranged GET (the total
@@ -278,7 +302,7 @@ async fn probe_size(
     let resp = match res {
         Ok(r) => r,
         Err(e) => {
-            log::warn!("[Proxy] probe_size failed to send: {e}");
+            log::warn!("[Proxy] probe_size failed to send: {}", e.without_url());
             return Err(());
         }
     };
@@ -339,6 +363,48 @@ mod tests {
     fn parse_range_only_first() {
         // Multiple ranges: only the first honoured.
         assert_eq!(parse_range("bytes=0-99,200-299", 1000), (0, 99, true));
+    }
+
+    /// Downloads from a server that has `track`, says it has `total` bytes, and leaves
+    /// `missing` bytes out of every longer part. Gives the kept copy and the number of
+    /// requests.
+    async fn download(track: Vec<u8>, total: i64, missing: usize) -> (Option<Bytes>, usize) {
+        use axum::http::{header, HeaderMap, StatusCode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (start, end, _) = parse_range(headers[header::RANGE].to_str().unwrap(), total);
+            let mut part = track[start as usize..=end as usize].to_vec();
+            if part.len() > missing {
+                part.truncate(part.len() - missing);
+            }
+            (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))], part)
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cache = VideoCache::new(CancellationToken::new());
+        download_into(client, url, cache.clone(), CancellationToken::new()).await;
+        assert!(cache.is_over());
+        (cache.complete_snapshot().map(|(kept, ..)| kept), requests.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_track_is_kept_only_whole() {
+        let track: Vec<u8> = (0..3 * DL_MIN_SEGMENT + 5).map(|i| (i % 251) as u8).collect();
+        let total = track.len() as i64;
+        let (kept, requests) = download(track.clone(), total, 0).await;
+        assert!(kept.is_some_and(|kept| kept == track));
+        assert!(requests > 2, "{requests}");
+        assert_eq!(download(track, total, 1).await.0, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_track_that_is_too_long_for_the_memory_is_not_fetched() {
+        assert_eq!(download(vec![0], MAX_CACHED_TRACK + 1, 0).await, (None, 1));
     }
 
     #[test]

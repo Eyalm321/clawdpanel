@@ -12,6 +12,7 @@
 //!   `rusty_ytdl` impl behind them (the XL extraction risk).
 //! * `address` — which addresses the local proxy takes.
 //! * `channel` — finds the live video a default station plays today.
+//! * `ytdlp` — asks an installed yt-dlp for the sound of an ordinary video.
 //! * [`proxy`] — the local HTTP proxy + VOD byte-cache.
 //! * [`staticize`] — the live-DASH staticizer (the "playing but silent" fix).
 //! * `limit` — reads an answer up to a size limit.
@@ -24,7 +25,6 @@ pub mod controller;
 pub mod engine;
 pub mod error;
 pub mod event;
-pub mod format;
 mod limit;
 #[cfg(any(windows, test))]
 mod live;
@@ -35,6 +35,7 @@ pub mod resolver;
 pub mod staticize;
 pub mod station;
 pub mod ytdl;
+mod ytdlp;
 
 pub use clawdpanel_types::{StationConfig, StationItem, StationItemKind};
 

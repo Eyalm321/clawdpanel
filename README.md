@@ -177,7 +177,7 @@ Pick the target monitor from the tray menu. On Windows, **AppBar mode** uses `SH
 
 ### Claude FM (headless Lo-Fi radio)
 
-Embedded YouTube audio stream — no browser windows needed.
+Embedded YouTube audio stream — no browser windows needed. Live streams play as they are. Ordinary videos and playlists of them need [yt-dlp](https://github.com/yt-dlp/yt-dlp) installed where the bar finds it (a folder in `PATH`); the bar never installs or updates it.
 
 - 📻 **Masked marquee**: when playing, the label scrolls `NOW PLAYING CLAUDE FM ·` horizontally behind a 75 px mask; reverts instantly on pause.
 - 🔊 **0–200 % volume range**: extended headroom mapped linearly to YouTube's `0–100`.

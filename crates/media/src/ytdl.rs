@@ -1,15 +1,14 @@
 //! YouTube extraction + the local HTTP proxy — a port of Go's `radio.Resolver`
 //! (`internal/radio/radio.go`), backed by `rusty_ytdl` instead of
-//! `kkdai/youtube`. This is the XL fidelity risk (signature-cipher + format
-//! selection drift with YouTube changes); it sits behind the
+//! `kkdai/youtube`. YouTube changes break this now and then; it sits behind the
 //! [`StreamResolver`](crate::StreamResolver) / [`PlaylistExpander`] traits so the
 //! rest of the spine stays green if extraction breaks.
 //!
 //! * Livestreams with a DASH manifest → the local `/dash` proxy (static-DASH
 //!   path), reported NOT live so EOS re-resolves a fresh window.
 //! * HLS-only livestreams → the HLS URL, reported live.
-//! * VOD → an audio-only format (itag 140 AAC preferred), routed through the
-//!   local `/stream` proxy + byte-cache.
+//! * VOD → the sound-only stream that yt-dlp finds (see `ytdlp`), routed through
+//!   the local `/stream` proxy + byte-cache.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -34,17 +33,17 @@ use tokio::sync::{watch, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use rusty_ytdl::search::{Playlist, PlaylistSearchOptions};
-use rusty_ytdl::{RequestOptions, Video, VideoFormat, VideoInfo, VideoOptions};
+use rusty_ytdl::{RequestOptions, Video, VideoInfo, VideoOptions};
 
 use crate::address;
 use crate::channel::{self, KnownStream};
 use crate::error::{Error, Result};
 use crate::event::ResolvedTrack;
-use crate::format::{pick_audio_index, FormatLike};
 use crate::limit::{self, MAX_ANSWER};
 use crate::proxy::{download_into, ByteCacheMap, VideoCache};
 use crate::resolver::{PlaylistExpander, StreamResolver};
 use crate::staticize::staticize_live_mpd;
+use crate::ytdlp;
 
 /// YouTube signs stream URLs with ~6h expiry; refresh well before. Playlist
 /// membership changes far less, so a much longer TTL. (Go constants.)
@@ -75,13 +74,20 @@ const SEGMENT_CACHE_TTL_S: u64 = 180;
 /// googlevideo answers an unexpected User-Agent with a 403.
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
+/// For a whole answer, unless the request sets its own limit.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// `/stream` hands a track on as fast as the player takes it, so that answer stays open
+/// for as long as the track plays. What ends a dead one is `TRACK_STALL`.
+const TRACK_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
+const TRACK_STALL: Duration = Duration::from_secs(30);
+
 /// googlevideo also ties an address to the IP that asked for it, so the client sends
 /// from `ip`.
 fn client_from(ip: IpAddr) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .local_address(ip)
-        .timeout(Duration::from_secs(10))
+        .timeout(ANSWER_TIMEOUT)
 }
 
 /// For manifests and segments: a redirect stays on the stream servers.
@@ -154,6 +160,10 @@ pub struct YtdlResolver {
     /// How every address of the proxy starts, its key included.
     prefix: String,
     cache: Mutex<HashMap<String, TrackEntry>>,
+    /// The video the player asked for last.
+    wanted: Arc<Mutex<String>>,
+    /// Held while yt-dlp runs, so that only one runs at a time.
+    ytdlp: tokio::sync::Mutex<()>,
     playlist_cache: Mutex<HashMap<String, PlaylistEntry>>,
     byte_cache: Mutex<ByteCacheMap>,
     live_dash: Mutex<HashMap<String, String>>,
@@ -210,6 +220,8 @@ impl YtdlResolver {
             port,
             prefix: format!("http://{own_host}/{key}/"),
             cache: Mutex::new(HashMap::new()),
+            wanted: Arc::default(),
+            ytdlp: tokio::sync::Mutex::default(),
             playlist_cache: Mutex::new(HashMap::new()),
             byte_cache: Mutex::new(ByteCacheMap::default()),
             live_dash: Mutex::new(HashMap::new()),
@@ -256,7 +268,8 @@ impl YtdlResolver {
         format!("{}{path}", self.prefix)
     }
 
-    /// YouTube's answer for a video, with only the addresses of its stream servers.
+    /// YouTube's answer for a video. Its manifests are addresses of the stream servers;
+    /// the addresses of its formats are neither checked nor used.
     async fn video_info(&self, video_id: &str) -> Result<VideoInfo> {
         let options = VideoOptions {
             request_options: RequestOptions {
@@ -271,8 +284,16 @@ impl YtdlResolver {
             .get_info()
             .await
             .map_err(|e| Error::new(format!("youtube: get video info for {video_id}: {e}")))?;
-        keep_streams([&mut info.dash_manifest_url, &mut info.hls_manifest_url], &mut info.formats);
+        keep_stream(&mut info.dash_manifest_url);
+        keep_stream(&mut info.hls_manifest_url);
         Ok(info)
+    }
+
+    /// The track of a video, if it was resolved a short time ago.
+    fn cached_track(&self, video_id: &str) -> Option<ResolvedTrack> {
+        let cache = self.cache.lock();
+        let entry = cache.get(video_id)?;
+        (!entry.track.url.is_empty() && entry.at.elapsed() < CACHE_TTL).then(|| entry.track.clone())
     }
 
     /// Resolves the underlying stream URL (HLS manifest, `/dash` proxy URL, or a
@@ -283,11 +304,8 @@ impl YtdlResolver {
             return Err(Error::new("radio: empty video id"));
         }
         if !force_refresh {
-            let cache = self.cache.lock();
-            if let Some(e) = cache.get(video_id) {
-                if !e.track.url.is_empty() && e.at.elapsed() < CACHE_TTL {
-                    return Ok(e.track.clone());
-                }
+            if let Some(track) = self.cached_track(video_id) {
+                return Ok(track);
             }
         }
 
@@ -319,26 +337,20 @@ impl YtdlResolver {
             }
         }
 
-        // VOD: pick an audio-only format (audio/mp4 itag 140 AAC preferred). Only
-        // consider formats rusty_ytdl actually deciphered (non-empty url): the
-        // adaptive audio itags are often signature-ciphered and left empty when
-        // the bundled decipher drifts from YouTube's player JS, in which case the
-        // muxed itag-18 (audio+video mp4) is the playable fallback — gstreamer's
-        // AUDIO playbin flag decodes only its audio track.
-        let usable: Vec<(usize, FmtAdapter)> = info
-            .formats
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| !f.url.is_empty())
-            .map(|(i, f)| (i, FmtAdapter::from(f)))
-            .collect();
-        if usable.is_empty() {
-            return Err(Error::new(format!("youtube: no deciphered format for {video_id}")));
+        self.resolve_ordinary(video_id, force_refresh).await
+    }
+
+    /// Resolves a video that is not live. Ends early once the player wants another one.
+    async fn resolve_ordinary(&self, video_id: &str, force_refresh: bool) -> Result<ResolvedTrack> {
+        let _only_run = self.ytdlp.lock().await;
+        // The run before this one may have been for the same video.
+        if !force_refresh {
+            if let Some(track) = self.cached_track(video_id) {
+                return Ok(track);
+            }
         }
-        let adapters: Vec<FmtAdapter> = usable.iter().map(|(_, a)| a.clone()).collect();
-        let pick = pick_audio_index(&adapters)
-            .ok_or_else(|| Error::new(format!("youtube: no playable format for {video_id}")))?;
-        let url = info.formats[usable[pick].0].url.clone();
+        let (wanted, id) = (self.wanted.clone(), video_id.to_string());
+        let url = ytdlp::audio_url(video_id, move || *wanted.lock() != id).await?;
         let track = ResolvedTrack { url, is_live: false };
         self.store_track(video_id, &track);
         Ok(track)
@@ -488,6 +500,7 @@ impl StreamResolver for YtdlResolver {
     /// Returns the player-facing URL: HLS/dash-proxy as-is, VOD routed through
     /// the local `/stream` proxy. (Go `Resolve`.)
     async fn resolve(&self, video_id: &str, force_refresh: bool) -> Result<ResolvedTrack> {
+        *self.wanted.lock() = video_id.trim().to_string();
         let track = self.resolve_direct(video_id, force_refresh).await?;
         if self.port == 0 || track.url.starts_with(&self.prefix) {
             return Ok(track);
@@ -580,35 +593,6 @@ impl YtdlResolver {
     }
 }
 
-// ── format adapter (bridges rusty_ytdl's VideoFormat to the portable picker) ──
-
-#[derive(Clone)]
-struct FmtAdapter {
-    mime: String,
-    has_audio: bool,
-    bitrate: u64,
-}
-impl From<&VideoFormat> for FmtAdapter {
-    fn from(f: &VideoFormat) -> Self {
-        FmtAdapter {
-            mime: f.mime_type.mime.to_string(),
-            has_audio: f.has_audio,
-            bitrate: f.bitrate,
-        }
-    }
-}
-impl FormatLike for FmtAdapter {
-    fn mime_type(&self) -> &str {
-        &self.mime
-    }
-    fn has_audio(&self) -> bool {
-        self.has_audio
-    }
-    fn bitrate(&self) -> u64 {
-        self.bitrate
-    }
-}
-
 // ── axum handlers ──
 
 #[derive(Deserialize)]
@@ -651,19 +635,26 @@ impl YtdlResolver {
         };
         let client = self.client_for_url(&track.url);
         let is_v6 = url_prefers_ipv6(&track.url);
-        println!("[Passthrough] Fetching VOD (is_v6={}): {}", is_v6, track.url);
+        println!("[Passthrough] Fetching VOD {video_id} (is_v6={is_v6})");
 
         let mut req = client.get(&track.url)
+            .timeout(TRACK_TIMEOUT)
             .header(header::REFERER, "https://www.youtube.com/")
             .header(header::ORIGIN, "https://www.youtube.com");
         if let Some(rng) = headers.get(header::RANGE) {
             req = req.header(header::RANGE, rng);
         }
-        let upstream = match req.send().await {
-            Ok(u) => u,
-            Err(e) => {
-                println!("[Passthrough] request error: {}", e);
+        let upstream = match tokio::time::timeout(ANSWER_TIMEOUT, req.send()).await {
+            Ok(Ok(u)) => u,
+            Ok(Err(e)) => {
+                // The address stays out of the text: it is signed and names the user's own IP.
+                let e = e.without_url();
+                println!("[Passthrough] request error: {e}");
                 return error_response(StatusCode::BAD_GATEWAY, &e.to_string());
+            }
+            Err(_) => {
+                println!("[Passthrough] request error: no answer");
+                return error_response(StatusCode::BAD_GATEWAY, "no answer");
             }
         };
         let status = upstream.status();
@@ -699,6 +690,8 @@ impl YtdlResolver {
 
         tokio::spawn(async move {
             let mut bytes_written = 0;
+            // Only the wait for googlevideo counts, not the one for the player.
+            let mut waiting_since = Instant::now();
             loop {
                 // Check if the cache has completed
                 if let Some((buf, _total, _ctype)) = vc.complete_snapshot() {
@@ -716,6 +709,11 @@ impl YtdlResolver {
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                         // Wake up periodically to check cache completion status
+                        if waiting_since.elapsed() >= TRACK_STALL {
+                            println!("[Passthrough] Upstream sends nothing any more");
+                            let _ = tx.send(Err(std::io::ErrorKind::TimedOut.into())).await;
+                            break;
+                        }
                     }
                     next = upstream_stream.next() => {
                         match next {
@@ -725,9 +723,11 @@ impl YtdlResolver {
                                     break;
                                 }
                                 bytes_written += len;
+                                waiting_since = Instant::now();
                             }
                             Some(Err(e)) => {
-                                println!("[Passthrough] Upstream read error: {}", e);
+                                let e = e.without_url();
+                                println!("[Passthrough] Upstream read error: {e}");
                                 let _ = tx.send(Err(std::io::Error::other(e))).await;
                                 break;
                             }
@@ -815,16 +815,11 @@ fn takes(url: &str) -> bool {
     stream
 }
 
-/// Drops every address the proxy may not fetch. A format without an address, which is
-/// common, is dropped without a log line.
-fn keep_streams(manifests: [&mut Option<String>; 2], formats: &mut Vec<VideoFormat>) {
-    let kept = |url: &str| !url.is_empty() && takes(url);
-    for manifest in manifests {
-        if !manifest.as_deref().is_some_and(kept) {
-            *manifest = None;
-        }
+/// Drops the address of a manifest that the proxy may not fetch.
+fn keep_stream(manifest: &mut Option<String>) {
+    if !manifest.as_deref().is_some_and(|url| !url.is_empty() && takes(url)) {
+        *manifest = None;
     }
-    formats.retain(|format| kept(&format.url));
 }
 
 fn not_a_stream() -> Response {
@@ -1609,18 +1604,13 @@ mod tests {
     fn only_stream_addresses_of_an_answer_are_kept() {
         let good = "https://manifest.googlevideo.com/api/manifest/dash/id/a.1";
         let kept = |url: &str| {
-            let (mut dash, mut hls) = (Some(url.to_string()), Some(url.to_string()));
-            let format = serde_json::json!({
-                "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 1, "url": url,
-                "hasVideo": false, "hasAudio": true, "isLive": false, "isHLS": false, "isDashMPD": false,
-            });
-            let mut formats = vec![serde_json::from_value::<VideoFormat>(format).unwrap()];
-            keep_streams([&mut dash, &mut hls], &mut formats);
-            [dash, hls, formats.pop().map(|format| format.url)]
+            let mut manifest = Some(url.to_string());
+            keep_stream(&mut manifest);
+            manifest
         };
-        assert_eq!(kept(good), [(); 3].map(|()| Some(good.to_string())));
+        assert_eq!(kept(good).as_deref(), Some(good));
         for bad in ["", "http://manifest.googlevideo.com/a", "https://example.com/a", "http://127.0.0.1:1/a"] {
-            assert_eq!(kept(bad), [None, None, None], "{bad}");
+            assert_eq!(kept(bad), None, "{bad}");
         }
     }
 
@@ -1925,7 +1915,7 @@ mod tests {
             let video = Video::new("4xDzrJKXOOY").unwrap();
             match video.get_info().await {
                 Ok(info) => {
-                    eprintln!("dash={:?} hls={:?} formats={}", info.dash_manifest_url.as_ref(), info.hls_manifest_url.as_ref(), info.formats.len());
+                    eprintln!("dash={:?} hls={:?}", info.dash_manifest_url.as_ref(), info.hls_manifest_url.as_ref());
                     if let Some(hls_url) = info.hls_manifest_url {
                         let client = reqwest::Client::new();
                         let resp = client.get(&hls_url).send().await.unwrap();
@@ -1946,45 +1936,73 @@ mod tests {
         });
     }
 
-    /// Network probe (Go `probe_test.go::TestProbeResolution`). `#[ignore]`d so
-    /// the offline gate stays green. Asserts the resolver returns a proxy URL
-    /// (resolution works); the actual byte fetch is logged, not asserted —
-    /// rusty_ytdl 0.7.4 leaves adaptive-format URLs ciphered and the itag-18
-    /// fallback URL needs the `n`-throttling transform / POToken googlevideo
-    /// rejects without (403). See the S7 extraction follow-up issue.
-    #[test]
-    #[ignore = "network: live YouTube extraction (rusty_ytdl)"]
-    fn probe_resolution_vod() {
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let resolver = YtdlResolver::new(tokio::runtime::Handle::current()).unwrap();
-            // Tycho VOD (same probe id as the Go test).
-            let track = resolver.resolve("BGXOYfZMR0w", true).await.expect("resolve");
-            eprintln!("resolved (is_live={}): {}", track.is_live, track.url);
-            assert!(track.url.contains("/stream?id="), "VOD should route through the proxy");
-
-            // Pull the first KiB through the proxy → exercises get_or_start + passthrough.
-            let resp = reqwest::Client::new()
-                .get(&track.url)
-                .header(reqwest::header::RANGE, "bytes=0-1023")
-                .send()
-                .await
-                .expect("proxy GET");
-            eprintln!("proxy status: {} (403 = known extraction gap)", resp.status());
-
-            // Wait and monitor background download
-            for i in 0..15 {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let cached = resolver.byte_cache.lock().get("BGXOYfZMR0w");
-                if let Some(vc) = cached {
-                    if let Some((_buf, total, ctype)) = vc.complete_snapshot() {
-                        eprintln!("Download complete after {}s! total={}, ctype={}", i + 1, total, ctype);
-                        return;
-                    }
-                }
+    /// The first video is short enough for the memory, the second one is not.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "network, and needs yt-dlp"]
+    async fn plays_ordinary_videos() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        for (id, fits) in [("dQw4w9WgXcQ", true), ("BGXOYfZMR0w", false)] {
+            let started = Instant::now();
+            let track = resolver.resolve(id, true).await.unwrap();
+            assert!(!track.is_live && track.url.contains("/stream?id="), "{id}");
+            println!("STATION {id} resolved in {:?}", started.elapsed());
+            for range in ["bytes=0-1023", "bytes=1000000-1001023"] {
+                let request = reqwest::Client::new().get(&track.url).header(header::RANGE, range);
+                let answer = request.send().await.unwrap();
+                assert_eq!(answer.status(), StatusCode::PARTIAL_CONTENT, "{id} {range}");
+                assert_eq!(answer.bytes().await.unwrap().len(), 1024, "{id} {range}");
             }
-            panic!("Download did not complete in 15 seconds!");
+            let cache = resolver.byte_cache.lock().get(id).unwrap();
+            while !cache.is_over() && started.elapsed() < Duration::from_secs(90) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(cache.is_over(), "{id}");
+            let size = cache.complete_snapshot().map(|(track, ..)| track.len());
+            println!("STATION {id} in memory: {size:?} after {:?}", started.elapsed());
+            assert_eq!(size.is_some(), fits, "{id}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "network, and needs yt-dlp"]
+    async fn a_newer_video_stops_the_search_for_an_older_one() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let older = {
+            let resolver = resolver.clone();
+            tokio::spawn(async move { resolver.resolve("BGXOYfZMR0w", true).await })
+        };
+        while resolver.ytdlp.try_lock().is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let newer = resolver.resolve("dQw4w9WgXcQ", true).await.unwrap();
+        assert!(newer.url.ends_with("dQw4w9WgXcQ"));
+        let error = older.await.unwrap().unwrap_err().0;
+        assert!(error.contains("another video"), "{error}");
+    }
+
+    /// A long track is read as slowly as it plays, so its answer takes longer than any
+    /// other one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ordinary_track_may_take_longer_than_other_answers() {
+        let app = Router::new().fallback(|| async {
+            let parts = futures_util::stream::unfold(0, |part| async move {
+                if part == 3 {
+                    return None;
+                }
+                tokio::time::sleep(ANSWER_TIMEOUT / 2).await;
+                Some((Ok::<_, std::io::Error>("sound"), part + 1))
+            });
+            Body::from_stream(parts)
         });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        resolver.store_track("a", &ResolvedTrack { url, is_live: false });
+        let vc = VideoCache::new(CancellationToken::new());
+        let answer = resolver.passthrough(&HeaderMap::new(), "a", vc).await;
+        let body = axum::body::to_bytes(answer.into_body(), 100).await.unwrap();
+        assert_eq!(body, "soundsoundsound");
     }
 
     #[tokio::test]

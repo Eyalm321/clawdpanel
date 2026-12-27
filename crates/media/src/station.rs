@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::event::{EmitFn, Event, State};
 use crate::parse::{has_multiple_tracks, parse_item};
 use crate::resolver::PlaylistExpander;
+use crate::ytdlp::ONLY_LIVE;
 
 /// Caps how many consecutive dead tracks we skip before declaring a station
 /// unavailable, regardless of queue length. (Go `maxFailStreak`.)
@@ -368,10 +369,9 @@ impl StationPlayer {
             }
             Action::GiveUp => {
                 let _ = self.stop();
-                self.forward(Event {
-                    station_idx: active_idx,
-                    ..Event::error("", "station unavailable")
-                });
+                // The one error the user can do something about.
+                let text = if ev.err == ONLY_LIVE { ONLY_LIVE } else { "station unavailable" };
+                self.forward(Event { station_idx: active_idx, ..Event::error("", text) });
             }
             Action::Skip => {}
         }
@@ -744,25 +744,27 @@ mod tests {
 
     #[test]
     fn give_up_when_all_dead() {
-        let r = rt();
-        let fc = FakeController::new();
-        let last_err = Arc::new(Mutex::new(String::new()));
-        let le = last_err.clone();
-        let emit: EmitFn = Arc::new(move |ev: Event| {
-            if ev.state == State::Error {
-                *le.lock() = ev.err;
+        for (error, shown) in [("dead", "station unavailable"), (ONLY_LIVE, ONLY_LIVE)] {
+            let r = rt();
+            let fc = FakeController::new();
+            let last_err = Arc::new(Mutex::new(String::new()));
+            let le = last_err.clone();
+            let emit: EmitFn = Arc::new(move |ev: Event| {
+                if ev.state == State::Error {
+                    *le.lock() = ev.err;
+                }
+            });
+            let s = StationPlayer::new(fc.clone(), Arc::new(FakeExpander { m: HashMap::new() }), emit, r.handle().clone());
+            {
+                let mut st = s.state.lock();
+                st.queue = vec!["a".into()]; // single dead track → give up immediately
+                st.cur = 0;
             }
-        });
-        let s = StationPlayer::new(fc.clone(), Arc::new(FakeExpander { m: HashMap::new() }), emit, r.handle().clone());
-        {
-            let mut st = s.state.lock();
-            st.queue = vec!["a".into()]; // single dead track → give up immediately
-            st.cur = 0;
+            s.on_audio_event(Event::error("a", error));
+            assert!(fc.try_next_played(Duration::from_millis(100)).is_none(), "gave up but still played");
+            assert!(fc.stop_count.load(Ordering::SeqCst) > 0, "expected Stop on give-up");
+            assert_eq!(*last_err.lock(), shown);
         }
-        s.on_audio_event(Event::error("a", "dead"));
-        assert!(fc.try_next_played(Duration::from_millis(100)).is_none(), "gave up but still played");
-        assert!(fc.stop_count.load(Ordering::SeqCst) > 0, "expected Stop on give-up");
-        assert_eq!(*last_err.lock(), "station unavailable");
     }
 
     #[test]
