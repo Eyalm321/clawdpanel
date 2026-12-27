@@ -16,4 +16,4 @@ This directory contains resources, templates, and scripts used for packaging the
         *   `wails_tools.nsh` - Included helper macros for file registration and installation.
         *   `configure-statusline.ps1` - PowerShell script to configure Claude Code's statusline integration.
 *   `linux/` - Linux-specific packaging assets (`nfpm.yaml`, desktop entry, and installer scripts).
-*   `tests/` - `test_statusline.py` runs the status line step of every installer on files in a temporary folder. `test_installer.py` runs the built Windows installer and checks the folder it picks (only on CI).
+*   `tests/` - `test_statusline.py` runs the status line step of every installer on files in a temporary folder. `test_installer.py` runs the built Windows installer and checks the folder it picks and what it leaves there (only on CI).
