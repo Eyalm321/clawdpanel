@@ -3,17 +3,21 @@
 //! Claude account's on-disk state, fetch live usage from Anthropic, and compute
 //! the [`BarData`] payload the HUD bar renders.
 
+pub mod accounts;
 pub mod api;
 pub mod compute;
 pub mod config;
 pub mod fetch;
+pub mod login;
 pub mod model;
 pub mod process;
 pub mod reader;
 
+pub use accounts::{read_accounts, AccountFolder, AccountUsage, UsageWindow};
 pub use api::ApiUsage;
 pub use compute::{render_meter, short_model_name, BarData, BAR_CHARS};
 pub use fetch::{default_fetch_fn, parse_usage_response, FetchFn, UsageCache};
+pub use login::{LoginId, Logins};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use once_cell::sync::Lazy;
@@ -57,6 +61,7 @@ where
     let sessions = reader::read_sessions(account_path);
     let notifs = reader::read_notifications(account_path);
     let mut api_usage = api::read_usage(account_path);
+    let mut fetched = None;
 
     // Prefer authoritative usage fetched straight from Anthropic. It bypasses any
     // ANTHROPIC_BASE_URL proxy, which typically doesn't relay /api/oauth/usage and
@@ -77,13 +82,14 @@ where
                             live.model_id = file.model_id.clone();
                         }
                     }
+                    fetched = Some(live.clone());
                     api_usage = Some(live);
                 }
             }
         }
     }
 
-    compute::compute_bar_data(
+    let mut bar = compute::compute_bar_data(
         account_name,
         sc.as_ref(),
         creds.as_ref(),
@@ -91,7 +97,9 @@ where
         notifs.as_ref(),
         api_usage.as_ref(),
         now,
-    )
+    );
+    bar.live = fetched;
+    bar
 }
 
 /// Returns the computed active status (BUSY / IDLE / OFFLINE) for the account.
@@ -106,5 +114,7 @@ pub fn default_account_path() -> Option<std::path::PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude"))
 }
 
+#[cfg(test)]
+mod test_dir;
 #[cfg(test)]
 mod tests;

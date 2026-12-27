@@ -40,6 +40,8 @@ pub struct BarData {
     pub limit_exceeded: bool,
     /// Unix ms.
     pub last_updated: i64,
+    /// The fetched numbers behind this payload; `None` when they came from the file.
+    pub live: Option<ApiUsage>,
 }
 
 /// Derives all display metrics from raw file data. `api_usage` may be `None` if
@@ -170,6 +172,7 @@ where
         status,
         limit_exceeded,
         last_updated: now.timestamp_millis(),
+        live: None,
     }
 }
 
