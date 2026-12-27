@@ -32,6 +32,15 @@ rusty_ytdl = { version = "0.7", default-features = false, features = ["rustls-tl
 # Linux audio backend: 1:1 of the existing playbin preroll/buffer logic.
 gstreamer = "0.23"
 
+[target.'cfg(windows)'.dependencies]
+# Windows audio backend: the system's own MediaPlayer.
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Media_Core",
+    "Media_Playback",
+    "Media_Streaming_Adaptive",
+] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "test-util"] }
 # Real XML parse for the staticizer acceptance gate (mirrors Go's encoding/xml
