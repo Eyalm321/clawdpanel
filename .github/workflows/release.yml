@@ -55,7 +55,7 @@ jobs:
           curl -sSfL --retry 5 --retry-all-errors -o nsis.zip \
             "https://downloads.sourceforge.net/project/nsis/NSIS%203/$NSIS_VERSION/nsis-$NSIS_VERSION.zip"
           echo "$NSIS_SHA256  nsis.zip" | sha256sum --check --strict
-          unzip -q nsis.zip -d "$(cygpath -u "$RUNNER_TEMP")"
+          7z x -bso0 -bsp0 -o"$RUNNER_TEMP" nsis.zip
           rm nsis.zip
           echo "MAKENSIS=$(cygpath -u "$RUNNER_TEMP")/nsis-$NSIS_VERSION/makensis.exe" >> "$GITHUB_ENV"
 
