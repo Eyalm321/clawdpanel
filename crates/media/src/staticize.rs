@@ -1,7 +1,7 @@
-//! Live-DASH staticizer — a byte-for-byte port of Go's `staticizeLiveMPD*`
-//! (`internal/radio/radio.go`). This is the "playing but silent" fix: it rewrites
-//! YouTube's dynamic live MPD into a static one covering the freshest part of the
-//! DVR window, shifting `presentationTimeOffset` + `startNumber` by the dropped
+//! Live-DASH staticizer — a port of Go's `staticizeLiveMPD*`
+//! (`internal/radio/radio.go`), which also fills a list that is too short.
+//! This is the "playing but silent" fix: it rewrites YouTube's dynamic live MPD
+//! into a static one covering the freshest part of the DVR window, shifting `presentationTimeOffset` + `startNumber` by the dropped
 //! lead so the sink doesn't schedule audio hours into the future. Every invariant
 //! is preserved verbatim, including the `timescale="1000"` assert and the
 //! `r=`-repeat rejection — mis-shifting the PTO reproduces the silence bug.
@@ -30,6 +30,8 @@ static RE_SEG_LIST_BLOCK: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?s)<SegmentList[^>]*>.*?</SegmentList>"#).unwrap());
 static RE_START_NUMBER: Lazy<Regex> = Lazy::new(|| Regex::new(r#"startNumber="\d+""#).unwrap());
 static RE_PTO_ATTR: Lazy<Regex> = Lazy::new(|| Regex::new(r#"presentationTimeOffset="\d+""#).unwrap());
+static RE_REWIND: Lazy<Regex> = Lazy::new(|| Regex::new(r#"\btimeShiftBufferDepth="PT(\d+)(\.\d+)?S""#).unwrap());
+static RE_SEG_MEDIA: Lazy<Regex> = Lazy::new(|| Regex::new(r#"^<SegmentURL media="sq/(\d+)(/[^"]*)?"/>$"#).unwrap());
 static RE_INT: Lazy<Regex> = Lazy::new(|| Regex::new(r#"\d+"#).unwrap());
 
 /// Static-manifest window bound, overridable via `CLAWDPANEL_LIVE_WINDOW_MS`
@@ -107,6 +109,8 @@ fn staticize_live_mpd_windowed(body: &str, window_ms: i64, drop_trailing: usize)
     if RE_SEG_REPEAT.is_match(&out) {
         return Err(Error::new("segment timeline uses r= repeat compaction"));
     }
+
+    out = list_older_segments(body, out, window_ms, drop_trailing);
 
     // Hold back the freshest `drop_trailing` segments from the live edge so the
     // player doesn't request a listed-but-not-yet-published segment (→ 403).
@@ -186,6 +190,73 @@ fn staticize_live_mpd_windowed(body: &str, window_ms: i64, drop_trailing: usize)
         1,
     );
     Ok(out)
+}
+
+/// Lists older segments too, until `out` covers the window and the held back edge.
+/// Some streams list only their last few seconds, which would play as a few seconds
+/// between two reloads, but still serve all of `timeShiftBufferDepth`. That is the bound,
+/// not `earliestMediaSequence`: the first answer of a session puts that one seconds back.
+/// A list that is long enough or has another shape than expected stays as it is.
+fn list_older_segments(body: &str, out: String, window_ms: i64, drop_trailing: usize) -> String {
+    let Some(add) = older_segments(body, &out, window_ms, drop_trailing) else {
+        return out;
+    };
+    RE_SEG_LIST_BLOCK
+        .replace_all(&out, |caps: &Captures| {
+            let mut block = caps[0].to_string();
+            if let Some(first) = RE_S_ENTRY.find(&block) {
+                let (at, older) = (first.start(), first.as_str().repeat(add.count as usize));
+                block.insert_str(at, &older);
+            }
+            if let Some(first) = RE_SEG_URL.find(&block) {
+                let rest = RE_SEG_MEDIA.captures(first.as_str()).and_then(|c| c.get(2)).map_or("", |m| m.as_str());
+                let older: String = (add.first - add.count..add.first)
+                    .map(|seq| format!(r#"<SegmentURL media="sq/{seq}{rest}"/>"#))
+                    .collect();
+                let at = first.start();
+                block.insert_str(at, &older);
+            }
+            block = replace_int_attr(&block, &RE_START_NUMBER, "startNumber", |v| v - add.count);
+            replace_int_attr(&block, &RE_PTO_ATTR, "presentationTimeOffset", |v| v - add.count * add.seg_ms)
+        })
+        .into_owned()
+}
+
+struct OlderSegments {
+    /// The first segment listed so far.
+    first: i64,
+    count: i64,
+    seg_ms: i64,
+}
+
+/// How many segments can go in front of the listed ones, `None` if none.
+fn older_segments(body: &str, out: &str, window_ms: i64, drop_trailing: usize) -> Option<OlderSegments> {
+    let int = |re: &Regex, text: &str| RE_INT.find(re.find(text)?.as_str())?.as_str().parse::<i64>().ok();
+    let rewind_ms = RE_REWIND.captures(body)?[1].parse::<i64>().ok()?.checked_mul(1000)?;
+    let first = int(&RE_START_NUMBER, out)?;
+    let offset = int(&RE_PTO_ATTR, out)?;
+
+    // One duration for all, else the older ones may have another. A tiny one would make
+    // the list huge.
+    let durations: Vec<&str> = RE_SEG_DUR.captures_iter(out).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
+    let seg_ms = durations.first()?.parse::<i64>().ok().filter(|&ms| ms >= 500)?;
+    if durations.iter().any(|d| *d != durations[0]) {
+        return None;
+    }
+    // Every list has to count up from `first`, or its older addresses are a guess.
+    for block in RE_SEG_LIST_BLOCK.find_iter(out) {
+        let urls = RE_SEG_URL.find_iter(block.as_str());
+        for (url, seq) in urls.zip(first..) {
+            if RE_SEG_MEDIA.captures(url.as_str())?[1].parse::<i64>().ok()? != seq {
+                return None;
+            }
+        }
+    }
+
+    let want = (window_ms / seg_ms + drop_trailing as i64).min(rewind_ms / seg_ms);
+    // A stream that began a moment ago has nothing before segment 0.
+    let count = (want - durations.len() as i64).min(first).min(offset / seg_ms);
+    (count > 0).then_some(OlderSegments { first, count, seg_ms })
 }
 
 /// Rewrites the integer attribute matched by `re` inside `tag` by applying `f`.
@@ -294,6 +365,82 @@ mod tests {
         assert_eq!(RE_SEG_URL.find_iter(&out).count(), 8);
         assert!(out.contains(FIXTURE_LAST_SEG_URL), "freshest segment lost");
         assert_eq!(RE_S_ENTRY.find_iter(&out).count(), 4, "want 4 timeline <S> entries");
+    }
+
+    /// A stream that lists 3 segments of 2 s, but can be rewound by `rewind` seconds.
+    fn short_list(rewind: i64) -> String {
+        let urls = |lmt| -> String {
+            (5000..5003).map(|n| format!(r#"<SegmentURL media="sq/{n}/lmt/{lmt}"/>"#)).collect()
+        };
+        format!(
+            r#"<MPD xmlns:yt="y" type="dynamic" timeShiftBufferDepth="PT{rewind}.000S" yt:earliestMediaSequence="4993">
+<Period start="PT10000.533S">
+<SegmentList presentationTimeOffset="10000533" startNumber="5000" timescale="1000">
+<SegmentTimeline><S d="2000"/><S d="2000"/><S d="2000"/></SegmentTimeline>
+</SegmentList>
+<AdaptationSet mimeType="audio/mp4">
+<Representation id="139"><SegmentList>{}</SegmentList></Representation>
+<Representation id="140"><SegmentList>{}</SegmentList></Representation>
+</AdaptationSet>
+</Period>
+</MPD>"#,
+            urls(7),
+            urls(8),
+        )
+    }
+
+    /// The segment numbers of every address list.
+    fn listed(mpd: &str) -> Vec<Vec<i64>> {
+        let numbers = |block: &str| {
+            RE_SEG_URL.find_iter(block).map(|m| RE_SEG_MEDIA.captures(m.as_str()).unwrap()[1].parse().unwrap()).collect()
+        };
+        RE_SEG_LIST_BLOCK.find_iter(mpd).map(|m| numbers(m.as_str())).filter(|n: &Vec<i64>| !n.is_empty()).collect()
+    }
+
+    #[test]
+    fn a_short_list_is_filled_with_older_segments() {
+        // 20 s are 10 segments, and the 5 freshest are held back.
+        let out = staticize_live_mpd_window(&short_list(7200), 20 * 1000).expect("staticize");
+        assert!(well_formed(&out));
+        let want: Vec<i64> = (4988..4998).collect();
+        assert_eq!(listed(&out), [want.clone(), want]);
+        assert_eq!(RE_S_ENTRY.find_iter(&out).count(), 10);
+        assert!(out.contains(r#"startNumber="4988""#));
+        assert!(out.contains(&format!(r#"presentationTimeOffset="{}""#, 10000533 - 12 * 2000)));
+        assert!(out.contains(r#"mediaPresentationDuration="PT20.000S""#));
+        // Each list keeps its own ending.
+        assert!(out.contains("sq/4988/lmt/7") && out.contains("sq/4988/lmt/8"));
+    }
+
+    #[test]
+    fn a_short_list_is_filled_no_further_than_the_stream_serves() {
+        let out = staticize_live_mpd_window(&short_list(26), 60 * 1000).expect("staticize");
+        let want: Vec<i64> = (4990..4998).collect();
+        assert_eq!(listed(&out), [want.clone(), want]);
+        assert!(out.contains(r#"startNumber="4990""#));
+
+        // A stream that began a moment ago: segment 0 is the oldest.
+        let young = short_list(7200).replace("sq/500", "sq/").replace(r#"startNumber="5000""#, r#"startNumber="0""#);
+        let out = staticize_live_mpd_window(&young, 60 * 1000).expect("staticize");
+        assert_eq!(listed(&out)[0], [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_short_list_of_another_shape_stays_as_it_is() {
+        let want: Vec<i64> = (5000..5003).collect();
+        let same = |mpd: String| {
+            let out = staticize_live_mpd_window(&mpd, 20 * 1000).expect("staticize");
+            assert!(out.contains(r#"startNumber="5000""#) && out.contains(r#"presentationTimeOffset="10000533""#), "{out}");
+            assert_eq!(RE_S_ENTRY.find_iter(&out).count(), 3);
+            out
+        };
+        // Nothing older, or no word of it.
+        assert_eq!(listed(&same(short_list(6)))[0], want);
+        assert_eq!(listed(&same(short_list(7200).replace("timeShiftBufferDepth", "yt:other")))[0], want);
+        // Mixed durations, a gap in the numbers, addresses without a number.
+        same(short_list(7200).replacen(r#"<S d="2000"/>"#, r#"<S d="1900"/>"#, 1));
+        same(short_list(7200).replace("sq/5001/lmt/8", "sq/6001/lmt/8"));
+        same(short_list(7200).replace("sq/", "part/"));
     }
 
     #[test]
