@@ -10,6 +10,9 @@ clawdpanel-types.workspace = true
 # rustls-tls matches claude-core/media; JSON is parsed via serde_json over the
 # response bytes (no reqwest "json" feature), mirroring claude-core's fetch.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# The check of a downloaded installer: ring is what rustls already uses.
+ring = "0.17"
+tempfile = "3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 
@@ -47,3 +50,6 @@ windows-sys = { version = "0.61", features = [
 # `SysProcAttr{Setsid: true}`), called from `Command::pre_exec`.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "net", "time"] }
