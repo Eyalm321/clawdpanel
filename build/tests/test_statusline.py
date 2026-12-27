@@ -63,7 +63,7 @@ class Steps:
                 with open(settings, "wb") as f:
                     f.write(before)
             command, stdin = type(self).command(settings, mode)
-            env = dict(os.environ, USERPROFILE=home, HOME=home)
+            env = dict(os.environ, USERPROFILE=home)
             done = subprocess.run(command, input=stdin, env=env, text=True, encoding="utf-8",
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
             self.assertEqual(done.returncode, 0, done.stdout)
@@ -75,8 +75,12 @@ class Steps:
                 return f.read(), done.stdout
 
     def ours(self):
-        after, _ = self.step("install", None)
-        return json.loads(after)["statusLine"]
+        """The status line an install sets; worked out once per system."""
+        cls = type(self)
+        if "own_line" not in cls.__dict__:
+            after, _ = self.step("install", None)
+            cls.own_line = json.loads(after)["statusLine"]
+        return cls.own_line
 
     def assert_unchanged(self, mode, settings):
         before = settings if isinstance(settings, bytes) else json.dumps(settings).encode()
@@ -139,6 +143,32 @@ class Steps:
 
 class Linux(Steps, unittest.TestCase):
     command = staticmethod(embedded(("linux", "scripts", "postinstall.sh"), ("linux", "scripts", "preremove.sh")))
+
+
+@unittest.skipIf(os.name == "nt", "a shell script")
+class LinuxUpgrade(unittest.TestCase):
+    """Runs the whole remove script, with stand-ins for sudo and getent."""
+
+    def test_only_a_removal_takes_the_status_line_away(self):
+        ours = Linux().ours()
+        for argument, stays in (("0", False), ("remove", False), ("1", True), ("upgrade", True)):
+            with self.subTest(argument=argument), tempfile.TemporaryDirectory() as home:
+                tools = os.path.join(home, "tools")
+                os.mkdir(tools)
+                for name, line in (("sudo", 'shift 2; exec "$@"'),
+                                   ("getent", f"echo 'someone:x:1:1::{home}:/bin/sh'")):
+                    with open(os.path.join(tools, name), "w") as f:
+                        f.write(f"#!/bin/sh\n{line}\n")
+                    os.chmod(f.name, 0o755)
+                os.mkdir(os.path.join(home, ".claude"))
+                settings = os.path.join(home, ".claude", "settings.json")
+                with open(settings, "w") as f:
+                    json.dump({**OTHER_KEYS, "statusLine": ours}, f)
+                script = os.path.join(BUILD, "linux", "scripts", "preremove.sh")
+                env = dict(os.environ, SUDO_USER="someone", PATH=tools + os.pathsep + os.environ["PATH"])
+                subprocess.run(["sh", script, argument], env=env, check=True, stdout=subprocess.DEVNULL)
+                with open(settings) as f:
+                    self.assertEqual("statusLine" in json.load(f), stays)
 
 
 class MacOS(Steps, unittest.TestCase):

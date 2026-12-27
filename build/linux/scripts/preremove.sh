@@ -5,6 +5,13 @@
 
 set -u
 
+# An upgrade runs this too ("upgrade" from dpkg, 1 from rpm), and rpm runs it
+# after the new version's postinstall. Only a removal ("remove", 0) goes on.
+case "${1:-remove}" in
+    remove|0) ;;
+    *) exit 0 ;;
+esac
+
 if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = "root" ]; then
     exit 0
 fi
