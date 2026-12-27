@@ -269,9 +269,11 @@ Auto-created on first run:
 <details id="live-usage-capture">
 <summary><strong>How live usage capture works</strong></summary>
 
-ClawdPanel reads `rate_limits.json` in the default Claude folder (`.claude` in your home folder), which a Claude Code status line command writes. Installers add that command to `settings.json` in the same folder only when it has no `statusLine`, and uninstall removes only that command. Other keys are preserved.
+ClawdPanel reads `rate_limits.json` in each account's Claude folder, which a Claude Code status line command writes. Installers add that command to `settings.json` in the default Claude folder (`.claude` in your home folder) only when it has no `statusLine`, and uninstall removes only that command, from that folder. Other keys are preserved.
 
-If you built from source or use the AppImage, add this to that `settings.json`:
+For every other account, and if you built from source or use the AppImage, turn it on in the app: **Settings → ACCOUNTS → USAGE**. It shows the file and the exact change first and writes only after a second click. The rest of the file stays as it is, a copy of the old one is kept beside it, and a status line of your own is never replaced. **TURN OFF** takes the command out again; do that for the other accounts before you uninstall. Settings reads the file only to show whether capture is on.
+
+By hand, it is this in the `settings.json` of the account's folder:
 
 ```json
 "statusLine": {
@@ -282,9 +284,7 @@ If you built from source or use the AppImage, add this to that `settings.json`:
 
 If you have a status line of your own, let its command also save the JSON it gets on stdin to that file, with `captured_at` (milliseconds since 1970) added.
 
-Every Claude prompt then writes a tiny JSON payload to `rate_limits.json`, which ClawdPanel picks up instantly.
-
-The command writes to the folder the session uses. For an account in another folder, set the same hook in that folder's `settings.json`.
+Every Claude prompt then writes a tiny JSON payload to `rate_limits.json` in the folder that session uses, which ClawdPanel picks up instantly.
 
 </details>
 
