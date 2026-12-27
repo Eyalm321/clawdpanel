@@ -24,7 +24,7 @@ slint = { version = "1", default-features = false, features = [
 ] }
 # Background poll loop: a tokio runtime on its own thread drives the async
 # load_bar_data (~15s) + get_status (500ms) and pushes results onto the UI.
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
 
 # The docking test looks at the running bar from the outside.
 [target.'cfg(windows)'.dev-dependencies]
