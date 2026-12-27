@@ -77,8 +77,8 @@ struct RateLimitsFile {
     model_id: String,
     #[serde(default)]
     model: Option<RateLimitModel>,
+    /// Unix ms (the statusline hook writes `Date.now()`).
     #[serde(default)]
-    #[allow(dead_code)] // parsed for fidelity with the Go schema; not shown
     captured_at: i64,
     // The statusline wrapper dumps Claude Code's full statusline payload, where
     // the windows live nested under "rate_limits"; the top-level fields above
@@ -92,7 +92,20 @@ struct RateLimitsFile {
 /// captured is always shown, regardless of age (stale-but-real beats a blank
 /// meter).
 pub fn read_usage(account_path: &Path) -> Option<ApiUsage> {
-    let data = fs::read(account_path.join("rate_limits.json")).ok()?;
+    read_capture(account_path).map(|c| c.usage)
+}
+
+/// A captured `rate_limits.json` and when it was written.
+pub struct Capture {
+    pub usage: ApiUsage,
+    pub captured_at: Option<DateTime<Utc>>,
+}
+
+/// [`read_usage`] with the capture's time: the file's own `captured_at`, else its
+/// modification time.
+pub fn read_capture(account_path: &Path) -> Option<Capture> {
+    let file = account_path.join("rate_limits.json");
+    let data = fs::read(&file).ok()?;
     let mut rl: RateLimitsFile = serde_json::from_slice(&data).ok()?;
 
     let mut out = ApiUsage::unavailable();
@@ -130,7 +143,12 @@ pub fn read_usage(account_path: &Path) -> Option<ApiUsage> {
     if out.weekly_percent >= 1.0 {
         out.limit_exceeded = true;
     }
-    Some(out)
+    let captured_at = if rl.captured_at > 0 {
+        Utc.timestamp_millis_opt(rl.captured_at).single()
+    } else {
+        fs::metadata(&file).and_then(|m| m.modified()).ok().map(DateTime::from)
+    };
+    Some(Capture { usage: out, captured_at })
 }
 
 /// Clamps a fraction into `[0.0, 1.0]`.

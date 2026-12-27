@@ -48,6 +48,7 @@ async fn load_bar_data_populated_account() {
         status: "BUSY".to_string(),
         limit_exceeded: false, // weekly 0.68 < 1.0
         last_updated: fixed_now().timestamp_millis(),
+        live: None, // nothing fetched: the numbers are the file's
     };
 
     assert_eq!(got, want);
@@ -229,4 +230,5 @@ async fn live_overrides_file() {
     assert_eq!(got.hourly_percent, 0.10);
     assert_eq!(got.period_msg_limit, 1);
     assert_eq!(got.primary_model, "OPUS 4.7"); // backfilled from file
+    assert_eq!(got.live.expect("handed on").weekly_percent, 0.25);
 }
