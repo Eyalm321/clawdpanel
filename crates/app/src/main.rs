@@ -46,7 +46,10 @@ thread_local! {
 
 fn main() -> Result<(), slint::PlatformError> {
     // Force Slint to use the winit backend to ensure access to winit window functions.
-    std::env::set_var("SLINT_BACKEND", "winit");
+    // A value that already names it stays: `winit-software` draws without OpenGL.
+    if !std::env::var("SLINT_BACKEND").is_ok_and(|b| b.starts_with("winit")) {
+        std::env::set_var("SLINT_BACKEND", "winit");
+    }
 
     // Linux: run under XWayland even on Wayland sessions. Wayland gives apps no
     // way to self-position or stay always-on-top (GNOME/Mutter has no layer-shell

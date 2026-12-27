@@ -40,6 +40,8 @@ impl App {
         let child = Command::new(env!("CARGO_BIN_EXE_clawdpanel"))
             .env("APPDATA", &home)
             .env("USERPROFILE", &home)
+            // The hosted runners have no OpenGL driver.
+            .env("SLINT_BACKEND", "winit-software")
             .spawn()
             .unwrap();
         App { child, home }
