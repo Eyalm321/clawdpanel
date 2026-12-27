@@ -4,11 +4,11 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 
 use crate::address;
 use crate::error::{Error, Result};
@@ -19,13 +19,22 @@ pub const ONLY_LIVE: &str = "only live streams play without yt-dlp";
 const NAME: &str = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
 /// It takes about 5 s, and up to 25 s were seen.
 const TIME_LIMIT: Duration = Duration::from_secs(45);
+/// How long a run that nobody waits for may go on before it is ended by force.
+const LAST_LIMIT: Duration = Duration::from_secs(120);
+/// Who skips through ordinary videos starts a run with each.
+static SLOTS: Semaphore = Semaphore::const_new(3);
 /// An address is about 1 KB.
 const MAX_OUTPUT: u64 = 64 * 1024;
-/// Sound only, AAC first: both players decode it. `https` leaves out playlists of
-/// segments, which `/stream` cannot serve.
-const FORMAT: &str = "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]";
+/// Sound only. Windows gets AAC. GStreamer gets WebM: it cannot jump to another time in
+/// the MP4 files of YouTube (they are fragmented, and `/stream` pushes them to it).
+/// `https` leaves out playlists of segments, which `/stream` cannot serve.
+const FORMAT: &str = if cfg!(windows) {
+    "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]"
+} else {
+    "bestaudio[ext=webm][protocol=https]/bestaudio[protocol=https]"
+};
 
-/// Asks yt-dlp for the address of the sound of a video. Stops it once `unwanted` says
+/// Asks yt-dlp for the address of the sound of a video. Gives up once `unwanted` says
 /// that nobody waits for the answer.
 pub async fn audio_url(video_id: &str, unwanted: impl Fn() -> bool + Send + 'static) -> Result<String> {
     if !is_video_id(video_id) {
@@ -37,7 +46,7 @@ pub async fn audio_url(video_id: &str, unwanted: impl Fn() -> bool + Send + 'sta
     // Not on the runtime's own threads for such work: the runtime waits for those when
     // the bar quits.
     std::thread::spawn(move || {
-        let _ = tx.send(run(command, TIME_LIMIT, unwanted));
+        let _ = tx.send(run(command, TIME_LIMIT, &SLOTS, unwanted));
     });
     let output = rx.await.map_err(|_| Error::new("yt-dlp: no answer"))??;
     stream_address(&output).ok_or_else(|| Error::new("yt-dlp: the answer has no stream address"))
@@ -89,43 +98,76 @@ fn command(program: &Path, video_id: &str) -> Command {
     command
 }
 
-/// The output of `command`, if it ends well within `limit`.
-fn run(mut command: Command, limit: Duration, unwanted: impl Fn() -> bool) -> Result<String> {
+/// The output of `command`, if it ends well within `limit`. Otherwise its answer is
+/// dropped, and it ends by itself.
+fn run(
+    mut command: Command,
+    limit: Duration,
+    slots: &'static Semaphore,
+    unwanted: impl Fn() -> bool,
+) -> Result<String> {
     let replaced = || Error::new("yt-dlp: another video is wanted");
-    if unwanted() {
-        return Err(replaced());
-    }
+    let too_long = || Error::new("yt-dlp: took too long");
+    let end = Instant::now() + limit;
+    let slot = loop {
+        if unwanted() {
+            return Err(replaced());
+        }
+        if let Ok(slot) = slots.try_acquire() {
+            break slot;
+        }
+        if Instant::now() >= end {
+            return Err(too_long());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let failed = |e: std::io::Error| Error::new(format!("yt-dlp: {e}"));
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(failed)?;
     let output = child.stdout.take().expect("stdout is piped");
     let (tx, rx) = mpsc::channel();
-    // On its own thread, which nobody waits for: a program that yt-dlp started may
-    // keep the pipe open after yt-dlp was stopped.
+    // On its own thread, which nobody waits for: the run may go on after the answer is
+    // dropped, and a program that yt-dlp started may keep the pipe open even longer.
     std::thread::spawn(move || {
         let mut text = Vec::new();
         let read = output.take(MAX_OUTPUT).read_to_end(&mut text);
         let _ = tx.send(read.map(|_| text));
     });
 
-    let end = Instant::now() + limit;
     let stopped = loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break None,
             Ok(Some(status)) => break Some(Error::new(format!("yt-dlp: no address ({status})"))),
             Ok(None) if unwanted() => break Some(replaced()),
-            Ok(None) if Instant::now() >= end => break Some(Error::new("yt-dlp: took too long")),
+            Ok(None) if Instant::now() >= end => break Some(too_long()),
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => break Some(failed(e)),
         }
     };
     if let Some(error) = stopped {
-        let _ = child.kill();
-        let _ = child.wait();
+        std::thread::spawn(move || {
+            let_end(child, LAST_LIMIT);
+            drop(slot);
+        });
         return Err(error);
     }
     let text = rx.recv_timeout(Duration::from_secs(1)).map_err(|_| Error::new("yt-dlp: no answer"))?;
     Ok(String::from_utf8_lossy(&text.map_err(failed)?).into_owned())
+}
+
+/// Waits until `child` ends. The packaged yt-dlp is a starter that unpacks the real
+/// program into a temporary folder and removes it at the end. Ending the starter by
+/// force would leave both behind, so that comes only after `limit`.
+fn let_end(mut child: Child, limit: Duration) {
+    let end = Instant::now() + limit;
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// The one address in `output`, if it is one the proxy may fetch.
@@ -160,6 +202,15 @@ mod tests {
     }
 
     #[test]
+    fn asks_first_for_the_format_whose_timeline_the_player_can_use() {
+        let command = command(Path::new("/x/yt-dlp"), "jNQXAC9IVRw");
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let format = args[args.iter().position(|arg| *arg == "--format").unwrap() + 1];
+        let first = if cfg!(windows) { "bestaudio[ext=m4a]" } else { "bestaudio[ext=webm]" };
+        assert!(format.starts_with(first), "{format}");
+    }
+
+    #[test]
     fn an_answer_is_one_address_of_the_stream_servers() {
         let good = "https://rr1---sn-abc.googlevideo.com/videoplayback?id=a";
         assert_eq!(stream_address(&format!("{good}\n")).as_deref(), Some(good));
@@ -179,6 +230,11 @@ mod tests {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", script]);
             command
+        }
+
+        /// Slots of its own for each run, as the tests run side by side.
+        fn slots() -> &'static Semaphore {
+            Box::leak(Box::new(Semaphore::new(1)))
         }
 
         #[test]
@@ -205,27 +261,52 @@ mod tests {
         }
 
         #[test]
+        fn an_unwanted_run_cleans_up_and_the_next_one_waits_for_its_slot() {
+            let one: &Semaphore = Box::leak(Box::new(Semaphore::new(1)));
+            let folder = std::env::temp_dir().join(format!("clawdpanel-ytdlp-end-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            // As the packaged yt-dlp: a starter that removes its folder at the end.
+            let starter = shell(&format!("sleep 2; rmdir '{}'", folder.display()));
+            let asked = Instant::now();
+            let error = run(starter, TIME_LIMIT, one, || asked.elapsed() >= Duration::from_millis(100));
+            assert!(error.unwrap_err().0.contains("another video"));
+            assert!(asked.elapsed() < Duration::from_millis(1800), "waited for a run that nobody wants");
+            assert!(folder.exists());
+
+            let error = run(shell("echo a"), Duration::from_millis(100), one, || false).unwrap_err().0;
+            assert!(error.contains("too long"), "{error}");
+            assert_eq!(run(shell("echo a"), Duration::from_secs(10), one, || false).unwrap(), "a\n");
+            assert!(!folder.exists(), "the run was stopped before it cleaned up");
+        }
+
+        #[test]
+        fn a_run_that_never_ends_is_ended_by_force() {
+            let started = Instant::now();
+            let_end(shell("exec sleep 20").spawn().unwrap(), Duration::from_millis(300));
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        }
+
+        #[test]
         fn gives_the_output_of_a_run_that_ends_well() {
-            assert_eq!(run(shell("echo a"), TIME_LIMIT, || false).unwrap(), "a\n");
-            let error = run(shell("echo a; exit 3"), TIME_LIMIT, || false).unwrap_err().0;
+            assert_eq!(run(shell("echo a"), TIME_LIMIT, slots(), || false).unwrap(), "a\n");
+            let error = run(shell("echo a; exit 3"), TIME_LIMIT, slots(), || false).unwrap_err().0;
             assert!(error.contains("no address"), "{error}");
         }
 
         #[test]
-        fn stops_a_run_that_is_slow_unwanted_or_talks_too_much() {
+        fn gives_up_on_a_run_that_is_slow_unwanted_or_talks_too_much() {
             let started = Instant::now();
-            // The sleep keeps the pipe open after the shell is gone.
-            let error = run(shell("sleep 20; echo a"), Duration::from_millis(200), || false).unwrap_err().0;
+            let error = run(shell("sleep 5; echo a"), Duration::from_millis(200), slots(), || false).unwrap_err().0;
             assert!(error.contains("too long"), "{error}");
             for after in [0, 200] {
                 let (asked, after) = (Instant::now(), Duration::from_millis(after));
-                let error = run(shell("sleep 20; echo a"), TIME_LIMIT, || asked.elapsed() >= after).unwrap_err().0;
+                let error = run(shell("sleep 5; echo a"), TIME_LIMIT, slots(), || asked.elapsed() >= after).unwrap_err().0;
                 assert!(error.contains("another video"), "{error}");
             }
             // Nobody reads on after the limit, so writing fails and ends the program.
-            let error = run(shell("while echo aaaaaaaa; do :; done; exit 1"), TIME_LIMIT, || false).unwrap_err().0;
+            let error = run(shell("while echo aaaaaaaa; do :; done; exit 1"), TIME_LIMIT, slots(), || false).unwrap_err().0;
             assert!(error.contains("no address"), "{error}");
-            assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+            assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
         }
     }
 }
