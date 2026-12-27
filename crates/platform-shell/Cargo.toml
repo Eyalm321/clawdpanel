@@ -10,6 +10,9 @@ clawdpanel-types.workspace = true
 # rustls-tls matches claude-core/media; JSON is parsed via serde_json over the
 # response bytes (no reqwest "json" feature), mirroring claude-core's fetch.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# The check of a downloaded installer: ring is what rustls already uses.
+ring = "0.17"
+tempfile = "3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 
@@ -33,11 +36,15 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 x11rb = "0.13"
 gtk = "0.18"
 
-# Windows AppBar dock, window styles and monitor list.
+# Windows AppBar dock, window styles, monitor list, start on login and the
+# single-instance lock (creating an event needs `Win32_Security`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -47,3 +54,6 @@ windows-sys = { version = "0.61", features = [
 # `SysProcAttr{Setsid: true}`), called from `Command::pre_exec`.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "net", "time"] }

@@ -7,9 +7,11 @@
 //! both reserves the name (it auto-frees when the process dies — no stale lock
 //! files) and serves as the reveal-ping channel. A second instance fails to bind
 //! (`AddrInUse`), connects, sends `reveal`, and exits.
+//!
+//! On Windows it is a named event, which is both the lock and the ping: the
+//! system frees the name with the process, and a second instance sets the event.
 
-/// Held by the first instance to keep the listener socket bound for the life of
-/// the process. Dropping it stops the accept loop.
+/// Held by the first instance. The lock itself lasts until the process ends.
 pub struct SingleInstance {
     _private: (),
 }
@@ -59,12 +61,80 @@ where
     }
 }
 
-/// Non-Linux fallback: no cross-process locking (this slice targets Linux). Acts
-/// as if always the first instance so the app still launches.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn acquire<F>(id: &str, on_reveal: F) -> std::io::Result<Option<SingleInstance>>
+where
+    F: Fn() + Send + 'static,
+{
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, SetEvent, WaitForSingleObject, INFINITE,
+    };
+
+    // `Local` is the login session: every user who is signed in gets a bar.
+    let name: Vec<u16> = format!("Local\\{id}").encode_utf16().chain([0]).collect();
+    let (event, error) = unsafe {
+        // Resets itself after each wait and starts unset.
+        let event = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
+        (event, GetLastError())
+    };
+    if event.is_null() {
+        // It exists, but belongs to an instance that runs as administrator.
+        if error == ERROR_ACCESS_DENIED {
+            return Ok(None);
+        }
+        return Err(std::io::Error::from_raw_os_error(error as i32));
+    }
+    if error == ERROR_ALREADY_EXISTS {
+        unsafe {
+            SetEvent(event);
+            CloseHandle(event);
+        }
+        return Ok(None);
+    }
+    // The handle stays open on purpose: it holds the lock until the process ends.
+    let event = event as isize;
+    std::thread::spawn(move || {
+        while unsafe { WaitForSingleObject(event as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
+            on_reveal();
+        }
+    });
+    Ok(Some(SingleInstance { _private: () }))
+}
+
+/// Fallback without a lock: acts as if always the first instance, so the app
+/// still launches.
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn acquire<F>(_id: &str, _on_reveal: F) -> std::io::Result<Option<SingleInstance>>
 where
     F: Fn() + Send + 'static,
 {
     Ok(Some(SingleInstance { _private: () }))
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests {
+    use super::acquire;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn a_second_instance_reveals_the_first_and_gets_no_lock() {
+        let id = format!("com.clawdpanel.test-{}", std::process::id());
+        let (tx, revealed) = channel();
+        let first = acquire(&id, move || tx.send(()).unwrap()).unwrap();
+        assert!(first.is_some());
+        assert!(revealed.try_recv().is_err(), "nothing asked for the bar yet");
+
+        for _ in 0..2 {
+            let second = acquire(&id, || panic!("the second instance is never revealed")).unwrap();
+            assert!(second.is_none());
+            revealed.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+
+        let other = acquire(&format!("{id}-other"), || {}).unwrap();
+        assert!(other.is_some(), "another id is another lock");
+    }
 }

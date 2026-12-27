@@ -1,7 +1,8 @@
 //! Starts the real app on Windows and checks, from the outside, that the bar is
 //! docked: its place, size and styles, and the space the shell reserves for it
-//! while it runs and after it quits. Needs a desktop session with the Windows
-//! shell running (the hosted Windows CI runners have one).
+//! while it runs and after it quits. Then that a second start quits, and that the
+//! tray icon has its menu. Needs a desktop session with the Windows shell running
+//! (the hosted Windows CI runners have one).
 #![cfg(windows)]
 
 use std::path::PathBuf;
@@ -64,27 +65,63 @@ impl Drop for App {
     }
 }
 
-fn find_bar(pid: u32) -> Option<HWND> {
+/// The text a Windows call writes into a buffer, given the length it returns.
+fn text(read: impl FnOnce(*mut u16, i32) -> i32) -> String {
+    let mut buf = [0u16; 128];
+    let n = read(buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// The first top-level window of the process that `wanted` accepts.
+fn find_window(pid: u32, wanted: fn(HWND) -> bool) -> Option<HWND> {
     struct Search {
         pid: u32,
+        wanted: fn(HWND) -> bool,
         found: HWND,
     }
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> i32 {
         let search = &mut *(param as *mut Search);
         let mut owner = 0u32;
         GetWindowThreadProcessId(hwnd, &mut owner);
-        let mut title = [0u16; 64];
-        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-        let title = String::from_utf16_lossy(&title[..n.max(0) as usize]);
-        if owner == search.pid && title == "ClawdPanel" && IsWindowVisible(hwnd) != 0 {
+        if owner == search.pid && (search.wanted)(hwnd) {
             search.found = hwnd;
             return 0;
         }
         1
     }
-    let mut search = Search { pid, found: std::ptr::null_mut() };
+    let mut search = Search { pid, wanted, found: std::ptr::null_mut() };
     unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) };
     (!search.found.is_null()).then_some(search.found)
+}
+
+fn find_bar(pid: u32) -> Option<HWND> {
+    find_window(pid, |hwnd| {
+        text(|buf, len| unsafe { GetWindowTextW(hwnd, buf, len) }) == "ClawdPanel"
+            && unsafe { IsWindowVisible(hwnd) } != 0
+    })
+}
+
+fn class_of(hwnd: HWND) -> String {
+    text(|buf, len| unsafe { GetClassNameW(hwnd, buf, len) })
+}
+
+/// The hidden window the tray icon reports its clicks to.
+fn find_tray(pid: u32) -> Option<HWND> {
+    find_window(pid, |hwnd| class_of(hwnd) == "tray_icon_app")
+}
+
+/// An open popup menu.
+fn find_popup(pid: u32) -> Option<HWND> {
+    find_window(pid, |hwnd| class_of(hwnd) == "#32768")
+}
+
+/// The message by which the shell tells `tray-icon` about the mouse.
+const TRAY_MOUSE: u32 = 6002;
+
+fn menu_items(menu: HMENU) -> Vec<String> {
+    (0..unsafe { GetMenuItemCount(menu) })
+        .map(|i| text(|buf, len| unsafe { GetMenuStringW(menu, i as u32, buf, len, MF_BYPOSITION) }))
+        .collect()
 }
 
 type Edges = (i32, i32, i32, i32);
@@ -173,11 +210,22 @@ fn bar_docks_reserves_its_space_and_gives_it_back() {
         (r == docked, format!("{r:?}"))
     });
 
+    // A second start leaves the screen to the bar that is there.
+    let mut second = App::start("second", true);
+    wait_for("the second start quit", || {
+        assert!(second.bar().is_none(), "a second bar");
+        let status = second.child.try_wait().unwrap();
+        (status.is_some_and(|s| s.success()), format!("{status:?}"))
+    });
+    drop(second);
+    assert_eq!(rect_of(hwnd), docked, "the bar left its place");
+    assert_eq!(primary().1 .1, docked.3, "the reserved space changed");
+
     // Closing it quits the app and frees the space.
     unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
     wait_for("the app quit", || {
         let status = app.child.try_wait().unwrap();
-        (status.is_some(), format!("{status:?}"))
+        (status.is_some_and(|s| s.success()), format!("{status:?}"))
     });
     wait_for("the space given back", || {
         let free = primary().1;
@@ -189,7 +237,7 @@ fn bar_docks_reserves_its_space_and_gives_it_back() {
     // when the pointer touches the top edge.
     let middle = ((screen.0 + screen.2) / 2, (screen.1 + screen.3) / 2);
     unsafe { SetCursorPos(middle.0, middle.1) };
-    let app = App::start("unpinned", false);
+    let mut app = App::start("unpinned", false);
     wait_for("a bar window", || (app.bar().is_some(), format!("{:?}", app.bar())));
     let hwnd = app.bar().unwrap();
     wait_for("the bar slid away", || {
@@ -201,5 +249,46 @@ fn bar_docks_reserves_its_space_and_gives_it_back() {
     wait_for("the bar back at the pointer", || {
         let r = rect_of(hwnd);
         (r.1 == screen.1, format!("{r:?}"))
+    });
+
+    // The tray icon: a right click opens its menu. `tray-icon` opens it only when
+    // the shell knows where the icon is, so this also shows that it is there.
+    let pid = app.child.id();
+    wait_for("a tray icon", || (find_tray(pid).is_some(), format!("{:?}", find_tray(pid))));
+    let tray = find_tray(pid).unwrap();
+    wait_for("the tray menu", || {
+        if find_popup(pid).is_none() {
+            unsafe { PostMessageW(tray, TRAY_MOUSE, 0, WM_RBUTTONDOWN as LPARAM) };
+        }
+        (find_popup(pid).is_some(), format!("{:?}", find_popup(pid)))
+    });
+    let menu = unsafe { SendMessageW(find_popup(pid).unwrap(), MN_GETHMENU, 0, 0) } as HMENU;
+    let items = menu_items(menu);
+    println!("menu {items:?}");
+    let position = |label: &str| {
+        let found = items.iter().position(|item| item.starts_with(label));
+        found.unwrap_or_else(|| panic!("no {label} in {items:?}")) as i32
+    };
+    for label in ["Monitor 1", "Start on login", "Check for updates", "Settings..."] {
+        position(label);
+    }
+    let account = position("Account: ");
+    let checked =
+        || unsafe { GetMenuState(menu, account as u32, MF_BYPOSITION) } & MF_CHECKED != 0;
+    assert!(checked(), "the active account has no mark");
+    unsafe { PostMessageW(tray, WM_CANCELMODE, 0, 0) };
+    wait_for("the menu closed", || (find_popup(pid).is_none(), format!("{:?}", find_popup(pid))));
+
+    // A click on the active account keeps its mark.
+    let click = |item: i32| unsafe {
+        SendMessageW(tray, WM_COMMAND, GetMenuItemID(menu, item) as usize, 0)
+    };
+    click(account);
+    wait_for("the mark back after a click", || (checked(), format!("{}", checked())));
+
+    click(position("Quit"));
+    wait_for("the app quit from the tray", || {
+        let status = app.child.try_wait().unwrap();
+        (status.is_some_and(|s| s.success()), format!("{status:?}"))
     });
 }

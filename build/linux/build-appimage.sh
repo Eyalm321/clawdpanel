@@ -9,7 +9,10 @@
 #
 # Assumes:
 #   * ./bin/clawdpanel exists (CI copies target/release/clawdpanel there)
-#   * appimagetool is on $PATH (download from https://github.com/AppImage/AppImageKit/releases)
+#   * appimagetool is on $PATH (download from https://github.com/AppImage/appimagetool/releases)
+#
+# APPIMAGE_RUNTIME_FILE, when set, is the runtime put into the AppImage;
+# otherwise appimagetool downloads the newest one.
 
 set -eu
 
@@ -49,7 +52,8 @@ fi
 cp "$ROOT/build/linux/AppRun" "$APPDIR/AppRun"
 chmod +x "$APPDIR/AppRun"
 
-ARCH=x86_64 appimagetool "$APPDIR" "$OUT_DIR/ClawdPanel-x86_64.AppImage"
+ARCH=x86_64 appimagetool ${APPIMAGE_RUNTIME_FILE:+--runtime-file "$APPIMAGE_RUNTIME_FILE"} \
+  "$APPDIR" "$OUT_DIR/ClawdPanel-x86_64.AppImage"
 
 # Remove the staging tree so OUT_DIR only contains the AppImage. Without
 # this the AppDir and all its bundled GStreamer plugins / AppRun / icon /

@@ -19,9 +19,8 @@ mod reveal;
 pub mod single_instance;
 pub mod updater;
 
-// tray-icon's Linux backend (StatusNotifierItem/AppIndicator over GTK) is the
-// only one wired today; Windows/macOS trays land with S10/S11.
-#[cfg(target_os = "linux")]
+// The macOS tray lands with S11.
+#[cfg(any(target_os = "linux", windows))]
 pub mod tray;
 
 #[cfg(target_os = "linux")]
