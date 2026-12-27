@@ -497,6 +497,8 @@ where
 
     run_silent_installer(&tmp, &app_path).map_err(|e| format!("failed to run silent installer: {e}"))?;
 
+    #[cfg(windows)]
+    crate::release_app_bar();
     std::process::exit(0);
 }
 
