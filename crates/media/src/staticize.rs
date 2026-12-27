@@ -1,10 +1,11 @@
 //! Live-DASH staticizer — a port of Go's `staticizeLiveMPD*`
 //! (`internal/radio/radio.go`), which also fills a list that is too short.
 //! This is the "playing but silent" fix: it rewrites YouTube's dynamic live MPD
-//! into a static one covering the freshest part of the DVR window, shifting `presentationTimeOffset` + `startNumber` by the dropped
-//! lead so the sink doesn't schedule audio hours into the future. Every invariant
-//! is preserved verbatim, including the `timescale="1000"` assert and the
-//! `r=`-repeat rejection — mis-shifting the PTO reproduces the silence bug.
+//! into a static one covering the freshest part of the DVR window, shifting
+//! `presentationTimeOffset` + `startNumber` by the dropped lead so the sink
+//! doesn't schedule audio hours into the future. Every invariant is preserved
+//! verbatim, including the `timescale="1000"` assert and the `r=`-repeat
+//! rejection — mis-shifting the PTO reproduces the silence bug.
 
 use once_cell::sync::Lazy;
 use regex::{Captures, Regex};
