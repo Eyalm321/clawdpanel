@@ -21,10 +21,18 @@ if [ -z "$PYTHON" ] || [ ! -f "$SETTINGS_PATH" ]; then
     exit 0
 fi
 
-sudo -u "$TARGET_USER" "$PYTHON" - "$SETTINGS_PATH" uninstall <<'PYEOF'
+sudo -u "$TARGET_USER" "$PYTHON" - "$SETTINGS_PATH" <<'PYEOF'
 import json, os, sys, tempfile
 
 path = sys.argv[1]
+
+# Only this exact command is ours. Keep it in sync with the install script.
+STATUSLINE_CMD = (
+    "node -e \"const fs=require('fs');const p=require('path');const os=require('os');"
+    "const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);"
+    "fs.writeFileSync(p.join(os.homedir(),'.claude','rate_limits.json'),"
+    "JSON.stringify({...parsed,captured_at:Date.now()}))}\""
+)
 
 if not os.path.exists(path):
     sys.exit(0)
@@ -38,16 +46,23 @@ try:
 except json.JSONDecodeError:
     sys.exit(0)
 
-sl = settings.get("statusLine")
-if isinstance(sl, dict) and "rate_limits.json" in str(sl.get("command", "")):
-    settings.pop("statusLine", None)
-settings.pop("statuslineCommand", None)
+before = dict(settings)
+
+status_line = settings.get("statusLine")
+if isinstance(status_line, dict) and status_line.get("command") == STATUSLINE_CMD:
+    del settings["statusLine"]
+if settings.get("statuslineCommand") == STATUSLINE_CMD:
+    del settings["statuslineCommand"]
+
+if settings == before:
+    sys.exit(0)
 
 tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.", suffix=".tmp")
 try:
     with os.fdopen(tmp_fd, "w") as f:
         json.dump(settings, f, indent=2)
     os.replace(tmp_path, path)
+    print(f"ClawdPanel: settings updated ({path})")
 except Exception:
     try:
         os.unlink(tmp_path)
