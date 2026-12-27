@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -30,6 +31,16 @@ def uninstall_in_place(folder):
     # With _?= the uninstaller runs in place, so the call waits for it. It cannot
     # delete itself then and stays behind.
     subprocess.run(f'"{folder}\\uninstall.exe" /S _?={folder}', check=True, timeout=120)
+
+
+def hold(path):
+    """Opens the file so that nobody can write it, as Windows does with a running
+    program or a virus scanner with the file it reads. Returns what lets it go."""
+    import _winapi
+
+    share_read = 1
+    handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, share_read, 0, _winapi.OPEN_EXISTING, 0, 0)
+    return lambda: _winapi.CloseHandle(handle)
 
 
 def installed(folder):
@@ -62,14 +73,36 @@ class InstallFolder(unittest.TestCase):
         install()
         self.assertTrue(installed(DEFAULT))
 
-    def test_update_goes_to_the_chosen_folder(self):
+    def install_old_version(self):
         install(self.chosen)
         program = os.path.join(self.chosen, PROGRAM)
         with open(program, "wb") as f:
             f.write(b"old version")
+        return program
+
+    def test_update_goes_to_the_chosen_folder(self):
+        program = self.install_old_version()
+        install()
+        self.assertFalse(installed(DEFAULT), "a second copy in the default folder")
+        self.assertGreater(os.path.getsize(program), 100, "the program was not replaced")
+
+    def test_update_waits_for_a_program_in_use(self):
+        program = self.install_old_version()
+        release = threading.Timer(3, hold(program))
+        release.start()
+        self.addCleanup(release.join)
         install()
         self.assertGreater(os.path.getsize(program), 100, "the program was not replaced")
-        self.assertFalse(installed(DEFAULT), "a second copy in the default folder")
+
+    def test_update_fails_when_the_program_stays_in_use(self):
+        program = self.install_old_version()
+        release = hold(program)
+        try:
+            with self.assertRaises(subprocess.CalledProcessError):
+                install()
+        finally:
+            release()
+        self.assertEqual(os.path.getsize(program), len(b"old version"))
 
     def test_a_named_folder_wins(self):
         install(self.chosen)

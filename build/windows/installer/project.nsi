@@ -109,7 +109,28 @@ Section
 
     SetOutPath $INSTDIR
 
-    !insertmacro wails.files
+    # Windows or a virus scanner can hold the old program for a moment after the
+    # app has ended. By default a silent File then skips it and the installer still
+    # ends with 0, so an update that changed nothing looks like a good one.
+    SetOverwrite try
+    StrCpy $1 0
+    ${Do}
+        ClearErrors
+        !insertmacro wails.files
+        ${IfNot} ${Errors}
+            ${ExitDo}
+        ${EndIf}
+        IntOp $1 $1 + 1
+        ${If} $1 < 20
+            Sleep 500
+        ${Else}
+            MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$INSTDIR\${PRODUCT_EXECUTABLE} cannot be written. Close ${INFO_PRODUCTNAME} and try again." /SD IDCANCEL IDRETRY retry
+            SetErrorLevel 2
+            Abort "$INSTDIR\${PRODUCT_EXECUTABLE} cannot be written."
+            retry:
+        ${EndIf}
+    ${Loop}
+    SetOverwrite on
 
     # Older versions kept the status line script beside the program.
     Delete "$INSTDIR\configure-statusline.ps1"
