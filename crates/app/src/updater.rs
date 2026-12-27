@@ -200,8 +200,8 @@ fn build_window(st: &Rc<UpdateState>) -> Result<UpdateWindow, slint::PlatformErr
 }
 
 /// Streams, checks and installs `url` on a background thread, pushing progress onto
-/// `UpdateBridge`. On success the process is replaced by the detached installer
-/// (never returns); on failure the window shows the error.
+/// `UpdateBridge`. On success the app ends and the detached installer starts the
+/// new version; on failure the window shows the error.
 fn start_install(weak: slint::Weak<UpdateWindow>, url: String, sha256: String) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -235,12 +235,22 @@ fn start_install(weak: slint::Weak<UpdateWindow>, url: String, sha256: String) {
             });
         }));
 
-        // install_update exits the process on success, so reaching here is a
-        // failure (the download or the detached-install spawn errored).
-        if let Err(e) = result {
-            push_failure(&weak, e);
+        match result {
+            Ok(()) => quit_for_installer(),
+            Err(e) => push_failure(&weak, e),
         }
     });
+}
+
+/// Ends the app by way of `main`, which takes the tray icon away: Windows keeps
+/// showing the icon of a process that just exits. The hard exit is for an event
+/// loop that hangs, and comes before the installer's 1 s wait is over.
+fn quit_for_installer() -> ! {
+    let _ = slint::quit_event_loop();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    #[cfg(windows)]
+    clawdpanel_platform_shell::release_app_bar();
+    std::process::exit(0);
 }
 
 /// Posts an install failure onto the window's progress panel.

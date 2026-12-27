@@ -487,9 +487,9 @@ pub async fn check_for_updates(current: &str) -> UpdateCheckResult {
     res
 }
 
-/// Downloads the installer, then runs the detached installer + relaunch and exits
-/// the process. Returns only on failure; on success it never returns
-/// (`std::process::exit(0)`). Port of `InstallUpdate`.
+/// Downloads the installer, then starts the detached installer + relaunch. On
+/// success the caller must end the app within a second: the installer waits that
+/// long before it replaces the program. Port of `InstallUpdate`.
 pub async fn install_update<F>(download_url: &str, sha256: &str, on_progress: F) -> Result<(), String>
 where
     F: FnMut(f64, f64, f64),
@@ -502,10 +502,7 @@ where
     run_silent_installer(&installer, &app_path).map_err(|e| format!("failed to run silent installer: {e}"))?;
     // The detached installer still needs the folder, and removes it.
     let _ = dir.keep();
-
-    #[cfg(windows)]
-    crate::release_app_bar();
-    std::process::exit(0);
+    Ok(())
 }
 
 /// Streams the installer into a new folder of its own (pushing percent +
