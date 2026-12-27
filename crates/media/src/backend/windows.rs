@@ -509,9 +509,9 @@ pub(super) mod tests {
 
     #[test]
     fn manifests_are_told_from_files() {
-        assert!(is_live_window("http://127.0.0.1:1/dash?id=a"));
+        assert!(is_live_window("http://127.0.0.1:1/0a1b/dash?id=a"));
         for url in [
-            "http://127.0.0.1:1/hls/master?id=a",
+            "http://127.0.0.1:1/0a1b/hls/master?id=a",
             "https://example.com/a/index.m3u8",
             "https://example.com/a.mpd#t=1",
         ] {

@@ -223,7 +223,8 @@ fn setup_user_agent_injection(element: &gst::Element) {
 impl Player for LinuxPlayer {
     fn play(&self, url: &str) -> Result<()> {
         let s = &self.shared;
-        println!("[play] (re)start pipeline → {url}");
+        // Only the end: the start of a proxy address holds its key.
+        println!("[play] (re)start pipeline → {}", url.rsplit('/').next().unwrap_or_default());
         // Stop previous playback.
         let _ = s.playbin.set_state(gst::State::Ready);
         s.playbin.set_property("uri", url);
