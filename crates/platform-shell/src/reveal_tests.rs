@@ -281,6 +281,38 @@ fn new_reveal_supersedes_in_flight() {
 }
 
 #[test]
+fn init_ends_a_slide_in_progress() {
+    let fake = FakeOps::new(false);
+    fake.set_pos(100, 50); // on-screen
+    let clk = ManualClock::new();
+    let (done, rx) = done_channel();
+    let c = new_test_controller(&fake, &clk, Some(done));
+    c.configure(test_mon(), BAR_HEIGHT, false, false);
+    c.sh.st.lock().unwrap().expanded = true;
+    c.set_expanded(false);
+    wait_for(|| clk.ticker_count() >= 1, "collapse ticker");
+
+    // The bar is docked again, pinned this time, while it slides away.
+    c.configure(test_mon(), BAR_HEIGHT, true, false);
+    c.init();
+    clk.advance(c.sh.durs.lock().unwrap().slide);
+    clk.tick(0);
+    recv_done(&rx);
+    assert_eq!(fake.move_count(), 0, "the old slide moved the docked bar");
+    assert!(c.expanded());
+}
+
+#[test]
+fn dropping_the_run_handle_stops_the_loop() {
+    let c = Controller::new(Box::new(FakeOps::new(false)));
+    let run = c.spawn_run();
+    let stop = run.stop.clone();
+    assert!(!stop.load(Ordering::Relaxed));
+    drop(run);
+    assert!(stop.load(Ordering::Relaxed));
+}
+
+#[test]
 fn apply_click_through() {
     struct Case {
         name: &'static str,

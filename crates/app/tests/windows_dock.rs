@@ -32,9 +32,13 @@ impl App {
         let home = std::env::temp_dir().join(format!("clawdpanel-{name}-{}", std::process::id()));
         let config = home.join("ClawdPanel");
         std::fs::create_dir_all(&config).unwrap();
+        // The default account is the real profile's, whatever USERPROFILE says.
+        let account = home.join("account").display().to_string().replace('\\', "/");
         std::fs::write(
             config.join("config.json"),
-            format!(r#"{{"pinned":{pinned},"features":{{"radio":false}}}}"#),
+            format!(
+                r#"{{"pinned":{pinned},"features":{{"radio":false}},"accounts":[{{"name":"main","path":"{account}"}}]}}"#
+            ),
         )
         .unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_clawdpanel"))

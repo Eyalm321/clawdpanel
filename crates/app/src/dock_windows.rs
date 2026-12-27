@@ -193,9 +193,12 @@ impl App {
         let Some(dock) = self.dock.as_mut() else { return };
 
         let height = shell::bar_height_px(&mon, BAR_HEIGHT);
+        dock.ctrl.cancel_slide();
         dock.win.apply_bar_styles();
         mon.work_top_offset = dock.win.dock_to_monitor(&mon, height, pinned);
         dock.width = shell::width_px(&mon);
+        // One line per dock, so a bar that keeps docking again shows in the log.
+        eprintln!("[dock] monitor {shown}, {} x {height}, pinned: {pinned}", dock.width);
         dock.ctrl.configure(mon, height, pinned, click_through);
         dock.ctrl.init();
 
