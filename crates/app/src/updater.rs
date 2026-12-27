@@ -192,17 +192,17 @@ fn build_window(st: &Rc<UpdateState>) -> Result<UpdateWindow, slint::PlatformErr
                 bridge.set_progress_status("Downloading Update...".into());
                 bridge.set_show_progress(true);
             }
-            start_install(weak.clone(), res.download_url.clone());
+            start_install(weak.clone(), res.download_url.clone(), res.download_sha256.clone());
         });
     }
 
     Ok(w)
 }
 
-/// Streams + installs `url` on a background thread, pushing progress onto
+/// Streams, checks and installs `url` on a background thread, pushing progress onto
 /// `UpdateBridge`. On success the process is replaced by the detached installer
 /// (never returns); on failure the window shows the error.
-fn start_install(weak: slint::Weak<UpdateWindow>, url: String) {
+fn start_install(weak: slint::Weak<UpdateWindow>, url: String, sha256: String) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -217,7 +217,7 @@ fn start_install(weak: slint::Weak<UpdateWindow>, url: String) {
 
         let prog_weak = weak.clone();
         let mut last_pct: i64 = -1;
-        let result = rt.block_on(shell_updater::install_update(&url, move |pct, dl, total| {
+        let result = rt.block_on(shell_updater::install_update(&url, &sha256, move |pct, dl, total| {
             // Throttle UI posts to whole-percent changes (a stream chunk fires
             // far more often than the bar can usefully repaint).
             let p = pct.round() as i64;
@@ -270,6 +270,7 @@ pub fn smoke_open() {
                 url: "https://github.com/Eyalm321/clawdpanel/releases/latest".into(),
                 changelog: "Smoke-test release notes.".into(),
                 download_url: String::new(),
+                download_sha256: String::new(),
                 error: String::new(),
             };
             open_window(&st, res);
