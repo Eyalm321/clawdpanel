@@ -9,6 +9,7 @@ Only on CI: it installs for all users.
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,9 +23,9 @@ PROGRAM = "clawdpanel.exe"
 DEFAULT = os.path.join(os.environ.get("ProgramW6432", ""), "ClawdPanel")
 
 
-def install(folder=None):
+def install(folder=None, switch=""):
     # /D= comes last and takes no quotes, also around spaces.
-    subprocess.run(f'"{INSTALLER}" /S' + (f" /D={folder}" if folder else ""), check=True, timeout=120)
+    subprocess.run(f'"{INSTALLER}" /S {switch}' + (f" /D={folder}" if folder else ""), check=True, timeout=120)
 
 
 def uninstall_in_place(folder):
@@ -41,6 +42,21 @@ def hold(path):
     share_read = 1
     handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, share_read, 0, _winapi.OPEN_EXISTING, 0, 0)
     return lambda: _winapi.CloseHandle(handle)
+
+
+def app_list(access=0):
+    """The program's entry in the list of installed apps."""
+    import winreg
+
+    key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ClawdPanelClawd Panel"
+    return winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY | access)
+
+
+def listed_version():
+    import winreg
+
+    with app_list() as key:
+        return winreg.QueryValueEx(key, "DisplayVersion")[0]
 
 
 def installed(folder):
@@ -74,8 +90,15 @@ class InstallFolder(unittest.TestCase):
         self.assertTrue(installed(DEFAULT))
 
     def install_old_version(self):
+        import winreg
+
         install(self.chosen)
-        program = os.path.join(self.chosen, PROGRAM)
+        with app_list(winreg.KEY_WRITE) as key:
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, "0.0.1")
+        return self.old_program(self.chosen)
+
+    def old_program(self, folder):
+        program = os.path.join(folder, PROGRAM)
         with open(program, "wb") as f:
             f.write(b"old version")
         return program
@@ -85,6 +108,24 @@ class InstallFolder(unittest.TestCase):
         install()
         self.assertFalse(installed(DEFAULT), "a second copy in the default folder")
         self.assertGreater(os.path.getsize(program), 100, "the program was not replaced")
+        self.assertNotEqual(listed_version(), "0.0.1")
+
+    def test_update_replaces_a_read_only_program(self):
+        program = self.install_old_version()
+        os.chmod(program, stat.S_IREAD)
+        self.addCleanup(lambda: installed(self.chosen) and os.chmod(program, stat.S_IWRITE))
+        install()
+        self.assertGreater(os.path.getsize(program), 100, "the program was not replaced")
+
+    def test_update_of_the_copy_in_the_default_folder(self):
+        # Two copies, and the list of installed apps names the other one.
+        other = self.install_old_version()
+        os.mkdir(DEFAULT)
+        self.addCleanup(shutil.rmtree, DEFAULT, ignore_errors=True)
+        program = self.old_program(DEFAULT)
+        install(DEFAULT, "/THISFOLDER")
+        self.assertGreater(os.path.getsize(program), 100, "the program was not replaced")
+        self.assertEqual(os.path.getsize(other), len(b"old version"), "the other copy was updated")
 
     def test_update_waits_for_a_program_in_use(self):
         program = self.install_old_version()
@@ -98,11 +139,13 @@ class InstallFolder(unittest.TestCase):
         program = self.install_old_version()
         release = hold(program)
         try:
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaises(subprocess.CalledProcessError) as failed:
                 install()
         finally:
             release()
+        self.assertEqual(failed.exception.returncode, 2)
         self.assertEqual(os.path.getsize(program), len(b"old version"))
+        self.assertEqual(listed_version(), "0.0.1", "the list of installed apps names a version that is not there")
 
     def test_a_named_folder_wins(self):
         install(self.chosen)
@@ -144,6 +187,33 @@ class InstallFolder(unittest.TestCase):
         uninstall_in_place(self.chosen)
         self.assertEqual(set(os.listdir(self.chosen)), {"notes.txt", "photos", "uninstall.exe"})
         self.assertEqual(os.listdir(os.path.join(self.chosen, "photos")), ["cat.jpg"])
+
+    def test_uninstall_ends_the_program(self):
+        install(self.chosen)
+        program = os.path.join(self.chosen, PROGRAM)
+        # A program that waits for as long as its input stays open.
+        shutil.copyfile(os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe"), program)
+        with subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as running:
+            try:
+                uninstall_in_place(self.chosen)
+                self.assertIsNotNone(running.poll(), "the program still runs")
+            finally:
+                running.kill()
+        self.assertFalse(installed(self.chosen), "the program was not deleted")
+
+    def test_uninstall_that_cannot_delete_the_program_leaves_all_in_place(self):
+        install(self.chosen)
+        release = hold(os.path.join(self.chosen, PROGRAM))
+        try:
+            with self.assertRaises(subprocess.CalledProcessError) as failed:
+                uninstall_in_place(self.chosen)
+        finally:
+            release()
+        self.assertEqual(failed.exception.returncode, 2)
+        self.assertTrue(installed(self.chosen))
+        self.assertTrue(listed_version())
+        with open(self.settings, encoding="utf-8") as f:
+            self.assertIn("statusLine", json.load(f))
 
     def test_uninstall_removes_its_own_folder(self):
         install(self.chosen)
