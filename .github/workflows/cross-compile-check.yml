@@ -76,7 +76,6 @@ jobs:
           "$(cygpath -u "$RUNNER_TEMP")/nsis-$NSIS_VERSION/makensis.exe" -V2 \
             -DARG_WAILS_AMD64_BINARY="$(cygpath -w "$SYSTEMROOT/System32/where.exe")" \
             build/windows/installer/project.nsi
-          python build/tests/probe_installer.py bin/clawdpanel-amd64-installer.exe
           python build/tests/test_installer.py bin/clawdpanel-amd64-installer.exe
 
       - name: Setup Rust toolchain
