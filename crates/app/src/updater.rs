@@ -92,6 +92,25 @@ pub fn show_update_window(res: UpdateCheckResult) {
 }
 
 
+/// Says that the last update did not go in, if the updater started the app to say so.
+/// The program is still the old version then.
+pub fn show_failed_update() {
+    if !std::env::args().skip(1).any(|arg| arg == shell_updater::UPDATE_FAILED) {
+        return;
+    }
+    // Once the bar is up, whose theme the window takes.
+    let _ = slint::invoke_from_event_loop(|| {
+        show_update_window(UpdateCheckResult {
+            current: CURRENT_VERSION.into(),
+            url: shell_updater::RELEASES_PAGE_URL.into(),
+            error: "The update could not be installed, so this is still the old version. \
+                    Try the update again, or open the download page and install it by hand."
+                .into(),
+            ..Default::default()
+        });
+    });
+}
+
 /// Opens (creating + wiring on first use) the update window, filling it from
 /// `res` and resetting the progress panel. Hidden — not destroyed — on close, so
 /// reopening is instant (the Wails "hide not close" behavior).

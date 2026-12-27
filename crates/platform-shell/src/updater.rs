@@ -16,7 +16,10 @@ use std::time::Duration;
 
 /// GitHub API + human releases page (verbatim from `app.go`).
 const RELEASES_API_URL: &str = "https://api.github.com/repos/Eyalm321/clawdpanel/releases/latest";
-const RELEASES_PAGE_URL: &str = "https://github.com/Eyalm321/clawdpanel/releases/latest";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/Eyalm321/clawdpanel/releases/latest";
+
+/// The app is started with this after an update that did not go in.
+pub const UPDATE_FAILED: &str = "--update-failed";
 
 /// One downloadable file of a GitHub release (Go `releaseAsset`).
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -356,23 +359,27 @@ pub fn resolve_relaunch_path(current: &Path) -> PathBuf {
 
 /// The PowerShell line that installs with admin rights after the app has quit,
 /// removes the download and starts the app again. If the user refuses the admin
-/// prompt, the old version starts again.
+/// prompt, the old version starts again. If the installer ends with an error, it
+/// starts with [`UPDATE_FAILED`].
 ///
 /// An installed app names its own folder, so with two copies on the PC the one
-/// that runs is updated. NSIS wants `/D=` last and without quotes, also around
-/// spaces.
+/// that runs is updated. `/THISFOLDER` is our installer's own: without it the
+/// default folder counts as not named. NSIS wants `/D=` last and without quotes,
+/// also around spaces.
 #[cfg(target_os = "windows")]
 fn install_script(installer_path: &Path, app_path: &Path) -> String {
     let args = match app_path.parent() {
-        Some(folder) if folder.join("uninstall.exe").exists() => format!("/S /D={}", folder.display()),
+        Some(folder) if folder.join("uninstall.exe").exists() => format!("/S /THISFOLDER /D={}", folder.display()),
         _ => "/S".to_string(),
     };
     format!(
         "Start-Sleep -Seconds 1; \
          Stop-Process -Name 'clawdpanel' -Force -ErrorAction SilentlyContinue; \
-         Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait; \
+         $setup = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru; \
          Remove-Item -LiteralPath {} -Recurse -Force -ErrorAction SilentlyContinue; \
-         Start-Process -FilePath {}",
+         $app = @{{ FilePath = {} }}; \
+         if ($setup -and $setup.ExitCode) {{ $app.ArgumentList = '{UPDATE_FAILED}' }}; \
+         Start-Process @app",
         powershell_quote(&installer_path.to_string_lossy()),
         powershell_quote(&args),
         powershell_quote(&installer_path.parent().unwrap_or(installer_path).to_string_lossy()),
@@ -725,19 +732,20 @@ mod tests {
             return;
         }
         // A copy without an uninstaller beside it was not installed: no /D= there.
-        install_line_case(false);
-        install_line_case(true);
+        install_line_case(false, 0);
+        install_line_case(true, 0);
+        install_line_case(true, 2);
     }
 
     #[cfg(target_os = "windows")]
-    fn install_line_case(has_uninstaller: bool) {
+    fn install_line_case(has_uninstaller: bool, exit_code: i32) {
         let base = tempfile::Builder::new().prefix("it's $home \u{2019}x ").tempdir().unwrap();
         let download = base.path().join("download");
         std::fs::create_dir(&download).unwrap();
         let installer = download.join("setup.cmd");
         std::fs::write(
             &installer,
-            "@chcp 65001 >nul\r\n@>\"%~dp0..\\installed.txt\" echo %*\r\n",
+            format!("@chcp 65001 >nul\r\n@>\"%~dp0..\\installed.txt\" echo %*\r\n@exit {exit_code}\r\n"),
         )
         .unwrap();
         if has_uninstaller {
@@ -746,7 +754,7 @@ mod tests {
         let app = base.path().join("app.cmd");
         std::fs::write(
             &app,
-            "@if exist \"%~dp0installed.txt\" echo yes>\"%~dp0started.tmp\"\r\n\
+            "@if exist \"%~dp0installed.txt\" >\"%~dp0started.tmp\" echo [%*]\r\n\
              @move \"%~dp0started.tmp\" \"%~dp0started.txt\"\r\n",
         )
         .unwrap();
@@ -759,9 +767,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
         }
         assert!(started.exists(), "the app was not started after the installer");
+        let app_args = std::fs::read_to_string(&started).unwrap();
+        let expected = if exit_code == 0 { "[]".to_string() } else { format!("[{UPDATE_FAILED}]") };
+        assert_eq!(app_args.trim(), expected, "installer exit code {exit_code}");
         let args = std::fs::read_to_string(base.path().join("installed.txt")).unwrap();
         let expected = if has_uninstaller {
-            format!("/S /D={}", base.path().display())
+            format!("/S /THISFOLDER /D={}", base.path().display())
         } else {
             "/S".to_string()
         };
