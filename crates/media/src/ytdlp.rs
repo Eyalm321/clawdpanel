@@ -99,7 +99,7 @@ fn command(program: &Path, video_id: &str) -> Command {
 }
 
 /// The output of `command`, if it ends well within `limit`. Otherwise its answer is
-/// dropped, and it ends by itself.
+/// dropped, and it ends by itself. The wait for a slot has the same limit, on its own.
 fn run(
     mut command: Command,
     limit: Duration,
@@ -108,7 +108,7 @@ fn run(
 ) -> Result<String> {
     let replaced = || Error::new("yt-dlp: another video is wanted");
     let too_long = || Error::new("yt-dlp: took too long");
-    let end = Instant::now() + limit;
+    let mut end = Instant::now() + limit;
     let slot = loop {
         if unwanted() {
             return Err(replaced());
@@ -121,6 +121,7 @@ fn run(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    end = Instant::now() + limit;
     let failed = |e: std::io::Error| Error::new(format!("yt-dlp: {e}"));
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(failed)?;
@@ -157,7 +158,8 @@ fn run(
 
 /// Waits until `child` ends. The packaged yt-dlp is a starter that unpacks the real
 /// program into a temporary folder and removes it at the end. Ending the starter by
-/// force would leave both behind, so that comes only after `limit`.
+/// force leaves both behind, and the real program may run on, so that comes only after
+/// `limit`, as the last resort.
 fn let_end(mut child: Child, limit: Duration) {
     let end = Instant::now() + limit;
     while let Ok(None) = child.try_wait() {
@@ -277,6 +279,18 @@ mod tests {
             assert!(error.contains("too long"), "{error}");
             assert_eq!(run(shell("echo a"), Duration::from_secs(10), one, || false).unwrap(), "a\n");
             assert!(!folder.exists(), "the run was stopped before it cleaned up");
+        }
+
+        #[test]
+        fn the_wait_for_a_slot_takes_nothing_from_the_time_of_the_run() {
+            let one: &Semaphore = Box::leak(Box::new(Semaphore::new(1)));
+            let taken = one.try_acquire().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                drop(taken);
+            });
+            let answer = run(shell("sleep 1; echo a"), Duration::from_millis(1700), one, || false);
+            assert_eq!(answer.unwrap(), "a\n");
         }
 
         #[test]
