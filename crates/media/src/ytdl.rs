@@ -34,7 +34,7 @@ use tokio::sync::{watch, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use rusty_ytdl::search::{Playlist, PlaylistSearchOptions};
-use rusty_ytdl::{Video, VideoFormat, VideoOptions, RequestOptions};
+use rusty_ytdl::{RequestOptions, Video, VideoFormat, VideoInfo, VideoOptions};
 
 use crate::address;
 use crate::channel::{self, KnownStream};
@@ -255,6 +255,25 @@ impl YtdlResolver {
         format!("{}{path}", self.prefix)
     }
 
+    /// YouTube's answer for a video, with only the addresses of its stream servers.
+    async fn video_info(&self, video_id: &str) -> Result<VideoInfo> {
+        let options = VideoOptions {
+            request_options: RequestOptions {
+                client: Some(self.http.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let video = Video::new_with_options(video_id, options)
+            .map_err(|e| Error::new(format!("youtube: new video {video_id}: {e}")))?;
+        let mut info = video
+            .get_info()
+            .await
+            .map_err(|e| Error::new(format!("youtube: get video info for {video_id}: {e}")))?;
+        keep_streams([&mut info.dash_manifest_url, &mut info.hls_manifest_url], &mut info.formats);
+        Ok(info)
+    }
+
     /// Resolves the underlying stream URL (HLS manifest, `/dash` proxy URL, or a
     /// direct googlevideo VOD URL). (Go `resolveDirect`.)
     async fn resolve_direct(&self, video_id: &str, force_refresh: bool) -> Result<ResolvedTrack> {
@@ -271,19 +290,7 @@ impl YtdlResolver {
             }
         }
 
-        let options = VideoOptions {
-            request_options: RequestOptions {
-                client: Some(self.http.clone()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let video = Video::new_with_options(video_id, options)
-            .map_err(|e| Error::new(format!("youtube: new video {video_id}: {e}")))?;
-        let info = video
-            .get_info()
-            .await
-            .map_err(|e| Error::new(format!("youtube: get video info for {video_id}: {e}")))?;
+        let info = self.video_info(video_id).await?;
 
         // Livestream: prefer the DASH manifest (separate fMP4 audio track; HLS is
         // muxed MPEG-TS that clicks every segment). The manifest goes through our
@@ -440,11 +447,7 @@ impl YtdlResolver {
             // Remember this fetch's session BaseURL as the current one, so segment
             // fetches off a now-stale window get re-pointed here (see remap below).
             // First (audio) BaseURL wins — video sets are already stripped.
-            self.current_baseurl
-                .lock()
-                .entry(video_id.to_string())
-                .and_modify(|b| *b = url.to_string())
-                .or_insert_with(|| url.to_string());
+            self.set_current_baseurl(video_id, url);
             let hex_url = to_hex(url.as_bytes());
             format!("<BaseURL{}>{}</BaseURL>", attrs, self.own_url(&format!("proxy_segment/{hex_url}/")))
         }).into_owned();
@@ -474,19 +477,7 @@ impl YtdlResolver {
 
     /// Re-resolves a live stream's upstream DASH URL (expiry recovery).
     async fn reresolve_dash(&self, video_id: &str) -> Option<String> {
-        let options = VideoOptions {
-            request_options: RequestOptions {
-                client: Some(self.http.clone()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let video = Video::new_with_options(video_id, options).ok()?;
-        let info = video.get_info().await.ok()?;
-        let dash = info.dash_manifest_url?;
-        if dash.is_empty() {
-            return None;
-        }
+        let dash = self.video_info(video_id).await.ok()?.dash_manifest_url?;
         self.live_dash.lock().insert(video_id.to_string(), dash.clone());
         Some(dash)
     }
@@ -814,10 +805,29 @@ struct HlsSubParam {
     url: Option<String>,
 }
 
-/// The log line tells a new server name of YouTube from other failures; the address
-/// stays out of it.
+/// Whether the proxy may fetch `url`. The log line tells a new server name of YouTube
+/// from other failures; the address stays out of it.
+fn takes(url: &str) -> bool {
+    let stream = address::is_stream(url);
+    if !stream {
+        log::warn!("[radio] proxy: refused an address that is not a stream of YouTube");
+    }
+    stream
+}
+
+/// Drops every address the proxy may not fetch. A format without an address, which is
+/// common, is dropped without a log line.
+fn keep_streams(manifests: [&mut Option<String>; 2], formats: &mut Vec<VideoFormat>) {
+    let kept = |url: &str| !url.is_empty() && takes(url);
+    for manifest in manifests {
+        if !manifest.as_deref().is_some_and(kept) {
+            *manifest = None;
+        }
+    }
+    formats.retain(|format| kept(&format.url));
+}
+
 fn not_a_stream() -> Response {
-    log::warn!("[radio] proxy: refused an address that is not a stream of YouTube");
     error_response(StatusCode::BAD_REQUEST, "not a stream address")
 }
 
@@ -884,7 +894,7 @@ async fn hls_sub_handler(
         Ok(u) => u,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid UTF-8 in url"),
     };
-    if !address::is_stream(&real_url) {
+    if !takes(&real_url) {
         return not_a_stream();
     }
 
@@ -961,7 +971,7 @@ async fn proxy_segment_handler(
         final_url.push_str(query);
     }
 
-    if !address::is_stream(&final_url) {
+    if !takes(&final_url) {
         return not_a_stream();
     }
     r.proxy_segment(&headers, &final_url).await
@@ -1036,6 +1046,15 @@ impl YtdlResolver {
         format!("{}/{}", base.trim_end_matches('/'), &url[idx..])
     }
 
+    /// Takes the segment base that a manifest names, if it is one of the stream servers.
+    fn set_current_baseurl(&self, video_id: &str, base: &str) -> bool {
+        let taken = takes(base);
+        if taken {
+            self.current_baseurl.lock().insert(video_id.to_string(), base.to_string());
+        }
+        taken
+    }
+
     fn note_served_sq(&self, url: &str) {
         let sq = RE_SQ.captures(url)
             .and_then(|c| c.get(1))
@@ -1089,9 +1108,9 @@ impl YtdlResolver {
             if let Some(body) = self.fetch_manifest(&fresh).await {
                 let text = String::from_utf8_lossy(&body);
                 if let Some(caps) = RE_BASE_URL.captures(&text) {
-                    let base = caps[2].trim().to_string();
-                    self.current_baseurl.lock().insert(video_id.to_string(), base);
-                    println!("[radio] session refresh: BaseURL updated for {}", video_id);
+                    if self.set_current_baseurl(video_id, caps[2].trim()) {
+                        println!("[radio] session refresh: BaseURL updated for {}", video_id);
+                    }
                 }
             }
         }
@@ -1566,6 +1585,45 @@ mod tests {
         let client = resolver.client_for_url("https://a.googlevideo.com/a");
         assert!(client.get(format!("{server}/away")).send().await.unwrap_err().is_redirect());
         assert_eq!(*asked.lock(), ["/away"]);
+    }
+
+    #[test]
+    fn only_stream_addresses_of_an_answer_are_kept() {
+        let good = "https://manifest.googlevideo.com/api/manifest/dash/id/a.1";
+        let kept = |url: &str| {
+            let (mut dash, mut hls) = (Some(url.to_string()), Some(url.to_string()));
+            let format = serde_json::json!({
+                "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 1, "url": url,
+                "hasVideo": false, "hasAudio": true, "isLive": false, "isHLS": false, "isDashMPD": false,
+            });
+            let mut formats = vec![serde_json::from_value::<VideoFormat>(format).unwrap()];
+            keep_streams([&mut dash, &mut hls], &mut formats);
+            [dash, hls, formats.pop().map(|format| format.url)]
+        };
+        assert_eq!(kept(good), [(); 3].map(|()| Some(good.to_string())));
+        for bad in ["", "http://manifest.googlevideo.com/a", "https://example.com/a", "http://127.0.0.1:1/a"] {
+            assert_eq!(kept(bad), [None, None, None], "{bad}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manifest_leads_segments_only_to_the_stream_servers() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let good = "https://rr1---sn-abc.googlevideo.com/videoplayback/id/a.1/";
+        for (video, base, kept) in [
+            ("one", good, Some(good.to_string())),
+            ("two", "http://127.0.0.1:1/", None),
+            ("three", "https://example.com/", None),
+        ] {
+            let manifest = format!("<MPD><BaseURL>{base}</BaseURL></MPD>");
+            let app = Router::new().fallback(move || async move { manifest });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            resolver.live_dash.lock().insert(video.to_string(), server);
+            assert_eq!(resolver.serve_live_manifest(video).await.status(), StatusCode::OK);
+            assert_eq!(resolver.current_baseurl.lock().get(video).cloned(), kept, "{base}");
+        }
     }
 
     /// The player asks for the next segment within moments of the first one, so the
