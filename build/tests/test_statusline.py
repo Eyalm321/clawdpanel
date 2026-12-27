@@ -178,6 +178,32 @@ class MacOS(Steps, unittest.TestCase):
     command = staticmethod(embedded(("darwin", "scripts", "postinstall"), ("darwin", "scripts", "preuninstall")))
 
 
+@unittest.skipIf(os.name == "nt", "the shell installers")
+class LinkedSettings(unittest.TestCase):
+    """settings.json as a symbolic link, as people have it who keep it in a repository."""
+
+    def test_the_link_stays_and_its_file_is_changed(self):
+        for system in (Linux, MacOS):
+            with self.subTest(system=system.__name__), tempfile.TemporaryDirectory() as home:
+                for folder in (".claude", "dotfiles"):
+                    os.mkdir(os.path.join(home, folder))
+                target = os.path.join(home, "dotfiles", "claude.json")
+                with open(target, "w", encoding="utf-8") as f:
+                    json.dump(OTHER_KEYS, f)
+                settings = os.path.join(home, ".claude", "settings.json")
+                link = os.path.join("..", "dotfiles", "claude.json")
+                os.symlink(link, settings)
+                for mode, expected in (("install", {**OTHER_KEYS, "statusLine": Linux().ours()}),
+                                       ("uninstall", OTHER_KEYS)):
+                    command, code = system.command(settings, mode)
+                    subprocess.run(command, input=code, text=True, encoding="utf-8",
+                                   check=True, stdout=subprocess.DEVNULL)
+                    self.assertEqual(os.readlink(settings), link)
+                    with open(target, encoding="utf-8") as f:
+                        self.assertEqual(json.load(f), expected)
+                    self.assertEqual(os.listdir(os.path.dirname(target)), ["claude.json"])
+
+
 @unittest.skipUnless(POWERSHELL, "no PowerShell here")
 class Windows(Steps, unittest.TestCase):
     command = staticmethod(windows)
