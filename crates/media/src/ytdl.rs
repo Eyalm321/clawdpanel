@@ -356,6 +356,19 @@ impl YtdlResolver {
         Ok(track)
     }
 
+    /// Another address for an ordinary video: googlevideo refuses one now and then,
+    /// even a new one.
+    async fn address_after(&self, video_id: &str, refused: &str) -> Result<ResolvedTrack> {
+        {
+            let mut cache = self.cache.lock();
+            // Another request may have brought a new one already.
+            if cache.get(video_id).is_some_and(|entry| entry.track.url == refused) {
+                cache.remove(video_id);
+            }
+        }
+        self.resolve_ordinary(video_id, false).await
+    }
+
     fn store_track(&self, video_id: &str, track: &ResolvedTrack) {
         self.cache.lock().insert(
             video_id.to_string(),
@@ -629,33 +642,45 @@ impl YtdlResolver {
     /// Proxies a single range request straight to googlevideo while the in-RAM
     /// copy is still downloading. (Go `passthrough`.)
     async fn passthrough(&self, headers: &HeaderMap, video_id: &str, vc: Arc<VideoCache>) -> Response {
-        let track = match self.resolve_direct(video_id, false).await {
+        let mut track = match self.resolve_direct(video_id, false).await {
             Ok(t) => t,
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
-        let client = self.client_for_url(&track.url);
-        let is_v6 = url_prefers_ipv6(&track.url);
-        println!("[Passthrough] Fetching VOD {video_id} (is_v6={is_v6})");
+        let mut asked_again = false;
+        let upstream = loop {
+            let client = self.client_for_url(&track.url);
+            let is_v6 = url_prefers_ipv6(&track.url);
+            println!("[Passthrough] Fetching VOD {video_id} (is_v6={is_v6})");
 
-        let mut req = client.get(&track.url)
-            .timeout(TRACK_TIMEOUT)
-            .header(header::REFERER, "https://www.youtube.com/")
-            .header(header::ORIGIN, "https://www.youtube.com");
-        if let Some(rng) = headers.get(header::RANGE) {
-            req = req.header(header::RANGE, rng);
-        }
-        let upstream = match tokio::time::timeout(ANSWER_TIMEOUT, req.send()).await {
-            Ok(Ok(u)) => u,
-            Ok(Err(e)) => {
-                // The address stays out of the text: it is signed and names the user's own IP.
-                let e = e.without_url();
-                println!("[Passthrough] request error: {e}");
-                return error_response(StatusCode::BAD_GATEWAY, &e.to_string());
+            let mut req = client.get(&track.url)
+                .timeout(TRACK_TIMEOUT)
+                .header(header::REFERER, "https://www.youtube.com/")
+                .header(header::ORIGIN, "https://www.youtube.com");
+            if let Some(rng) = headers.get(header::RANGE) {
+                req = req.header(header::RANGE, rng);
             }
-            Err(_) => {
-                println!("[Passthrough] request error: no answer");
-                return error_response(StatusCode::BAD_GATEWAY, "no answer");
+            let answer = match tokio::time::timeout(ANSWER_TIMEOUT, req.send()).await {
+                Ok(Ok(u)) => u,
+                Ok(Err(e)) => {
+                    // The address stays out of the text: it is signed and names the user's own IP.
+                    let e = e.without_url();
+                    println!("[Passthrough] request error: {e}");
+                    return error_response(StatusCode::BAD_GATEWAY, &e.to_string());
+                }
+                Err(_) => {
+                    println!("[Passthrough] request error: no answer");
+                    return error_response(StatusCode::BAD_GATEWAY, "no answer");
+                }
+            };
+            if answer.status() != StatusCode::FORBIDDEN || asked_again {
+                break answer;
             }
+            asked_again = true;
+            println!("[Passthrough] address refused, asking for a new one");
+            track = match self.address_after(video_id, &track.url).await {
+                Ok(t) => t,
+                Err(e) => return error_response(StatusCode::BAD_GATEWAY, &e.to_string()),
+            };
         };
         let status = upstream.status();
         println!("[Passthrough] status response: {}", status);
@@ -2003,6 +2028,50 @@ mod tests {
         let answer = resolver.passthrough(&HeaderMap::new(), "a", vc).await;
         let body = axum::body::to_bytes(answer.into_body(), 100).await.unwrap();
         assert_eq!(body, "soundsoundsound");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_address_is_replaced_once() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = {
+            let (resolver, asked, base) = (resolver.clone(), asked.clone(), base.clone());
+            Router::new().fallback(move |uri: axum::http::Uri| {
+                let (resolver, asked, base) = (resolver.clone(), asked.clone(), base.clone());
+                async move {
+                    let path = uri.path().to_string();
+                    asked.lock().push(path.clone());
+                    // Stands in for yt-dlp: the next address is there when the old one is refused.
+                    let next = match path.as_str() {
+                        "/refused" => "/good",
+                        "/refused-1" => "/refused-2",
+                        "/refused-2" => "/good",
+                        "/refused-last" => return error_response(StatusCode::FORBIDDEN, ""),
+                        _ => return Response::new(Body::from("sound")),
+                    };
+                    resolver.store_track("a", &ResolvedTrack { url: format!("{base}{next}"), is_live: false });
+                    error_response(StatusCode::FORBIDDEN, "")
+                }
+            })
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        for (first, status, requests) in [
+            ("/refused", StatusCode::OK, vec!["/refused", "/good"]),
+            ("/refused-1", StatusCode::FORBIDDEN, vec!["/refused-1", "/refused-2"]),
+            // No new address: "a" is no id that yt-dlp is started for.
+            ("/refused-last", StatusCode::BAD_GATEWAY, vec!["/refused-last"]),
+        ] {
+            asked.lock().clear();
+            resolver.store_track("a", &ResolvedTrack { url: format!("{base}{first}"), is_live: false });
+            let vc = VideoCache::new(CancellationToken::new());
+            let answer = resolver.passthrough(&HeaderMap::new(), "a", vc).await;
+            assert_eq!(answer.status(), status, "{first}");
+            assert_eq!(*asked.lock(), requests, "{first}");
+        }
+        assert!(resolver.cached_track("a").is_none(), "the refused address is kept");
     }
 
     #[tokio::test]
