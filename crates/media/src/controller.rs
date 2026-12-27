@@ -41,6 +41,9 @@ struct CtrlState {
     current_state: State,
     cur_is_live: bool,
     retried: bool,
+    /// While the address of the active video is looked up, the player still plays the
+    /// video before it.
+    looking_up: bool,
     last_progress: Option<Instant>,
 }
 
@@ -52,6 +55,7 @@ impl CtrlState {
             current_state: State::Idle,
             cur_is_live: false,
             retried: false,
+            looking_up: false,
             last_progress: None,
         }
     }
@@ -102,6 +106,11 @@ impl Inner {
     fn handle_player_event(self: &Arc<Self>, ev: Event) {
         let outcome = {
             let mut st = self.state.lock();
+
+            // What the video before this one does says nothing about this one.
+            if st.looking_up && !matches!(ev.state, State::Paused | State::Idle) {
+                return;
+            }
 
             // A terminal error is sticky until the next Play/Resume: the station
             // reacts to StateError by stopping the engine, and that stop's own
@@ -228,6 +237,7 @@ impl Inner {
             let mut st = self.state.lock();
             st.active_video_id.clear();
             st.current_state = State::Idle;
+            st.looking_up = false;
         }
         self.player.stop()
     }
@@ -265,6 +275,7 @@ impl TrackController for Inner {
             st.active_video_id = video_id.to_string();
             st.current_state = State::Loading;
             st.retried = false;
+            st.looking_up = true;
         }
         self.send(Event::with_video(State::Loading, video_id));
 
@@ -277,6 +288,7 @@ impl TrackController for Inner {
                         return Ok(()); // superseded, and the error may come from that
                     }
                     st.current_state = State::Error;
+                    st.looking_up = false;
                 }
                 self.send(Event::error(video_id, e.to_string()));
                 return Err(e);
@@ -287,6 +299,7 @@ impl TrackController for Inner {
             if st.active_video_id != video_id {
                 return Ok(()); // superseded by a newer PlayVideo
             }
+            st.looking_up = false;
             st.active_url = track.url.clone();
             st.cur_is_live = track.is_live;
         }
@@ -547,6 +560,56 @@ mod tests {
         assert_eq!((old, new), (Ok(()), Ok(())));
         assert_eq!(*events.lock(), [(State::Loading, "old".to_string()), (State::Loading, "new".to_string())]);
         assert_eq!(ctrl.0.state.lock().current_state, State::Loading);
+    }
+
+    /// Finds "second" only when it is told to.
+    #[derive(Default)]
+    struct Waits(tokio::sync::Notify);
+    #[async_trait]
+    impl StreamResolver for Waits {
+        async fn resolve(&self, video_id: &str, _force: bool) -> Result<ResolvedTrack> {
+            if video_id == "second" {
+                self.0.notified().await;
+            }
+            Ok(ResolvedTrack { url: video_id.to_string(), is_live: false })
+        }
+    }
+
+    #[test]
+    fn the_track_before_does_not_count_while_the_next_one_is_looked_up() {
+        let rt = rt();
+        let events = Arc::new(Mutex::new(Vec::<(State, String)>::new()));
+        let seen = events.clone();
+        let emit: EmitFn = Arc::new(move |ev| seen.lock().push((ev.state, ev.video_id)));
+        let resolver = Arc::new(Waits::default());
+        let sender = Arc::new(Mutex::new(None));
+        let kept = sender.clone();
+        let ctrl = build(rt.handle(), resolver.clone(), emit, move |_, tx| {
+            *kept.lock() = Some(tx.clone());
+            Ok(())
+        });
+        let track = ctrl.track_controller();
+        rt.block_on(track.play_video("first")).unwrap();
+        let from_player = |state| {
+            sender.lock().as_ref().unwrap().try_send(Event::state(state)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        from_player(State::Playing);
+        let next = rt.spawn(async move { track.play_video("second").await });
+        std::thread::sleep(Duration::from_millis(50));
+        from_player(State::Playing);
+        from_player(State::Ended);
+        from_player(State::Error);
+        resolver.0.notify_one();
+        rt.block_on(next).unwrap().unwrap();
+        from_player(State::Playing);
+        let expected = [
+            (State::Loading, "first"),
+            (State::Playing, "first"),
+            (State::Loading, "second"),
+            (State::Playing, "second"),
+        ];
+        assert_eq!(*events.lock(), expected.map(|(state, id)| (state, id.to_string())));
     }
 
     // Ported from Go controller_test.go::TestController_RetryOnce.
