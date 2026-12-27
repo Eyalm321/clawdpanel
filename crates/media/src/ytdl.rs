@@ -12,6 +12,7 @@
 //!   local `/stream` proxy + byte-cache.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{Query, State, Path as AxumPath};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
@@ -34,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use rusty_ytdl::search::{Playlist, PlaylistSearchOptions};
 use rusty_ytdl::{Video, VideoFormat, VideoOptions, RequestOptions};
 
+use crate::address;
 use crate::channel::{self, KnownStream};
 use crate::error::{Error, Result};
 use crate::event::ResolvedTrack;
@@ -68,6 +71,24 @@ const PREFETCH_PROBE_MARGIN: i64 = 4;
 /// Segment-cache TTL. Must exceed the readahead horizon plus one buffer cycle so a
 /// deep-prefetched segment survives until the player reaches it.
 const SEGMENT_CACHE_TTL_S: u64 = 180;
+
+/// googlevideo answers an unexpected User-Agent with a 403.
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/// googlevideo also ties an address to the IP that asked for it, so the client sends
+/// from `ip`.
+fn client_from(ip: IpAddr) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .local_address(ip)
+        .timeout(Duration::from_secs(10))
+}
+
+/// For manifests and segments: a redirect stays on the stream servers.
+fn stream_client(ip: IpAddr) -> reqwest::Result<reqwest::Client> {
+    client_from(ip).redirect(address::stream_redirects()).build()
+}
+
 static UPSTREAM_SEM: Lazy<tokio::sync::Semaphore> = Lazy::new(|| {
     let n = std::env::var("CLAWD_SEG_CONCURRENCY").ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -124,10 +145,13 @@ struct ManifestBody {
 /// never-freed `radio.Resolver`).
 pub struct YtdlResolver {
     rt: Handle,
+    /// For YouTube's own pages.
     http: reqwest::Client,
     http_v4: reqwest::Client,
     http_v6: reqwest::Client,
     port: u16,
+    /// How every address of the proxy starts, its key included.
+    prefix: String,
     cache: Mutex<HashMap<String, TrackEntry>>,
     playlist_cache: Mutex<HashMap<String, PlaylistEntry>>,
     byte_cache: Mutex<ByteCacheMap>,
@@ -158,7 +182,7 @@ pub struct YtdlResolver {
 
 impl YtdlResolver {
     /// Binds the local proxy to `127.0.0.1:0` and starts serving on `rt`. Errors
-    /// only if the listener can't bind; extraction failures surface later.
+    /// only if the listener can't bind or a client can't be made; extraction failures surface later.
     pub fn new(rt: Handle) -> Result<Arc<Self>> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|e| Error::new(format!("radio: proxy bind: {e}")))?;
@@ -170,33 +194,20 @@ impl YtdlResolver {
             .map_err(|e| Error::new(format!("radio: proxy addr: {e}")))?
             .port();
 
-        // googlevideo IP-locks the deciphered URL AND rejects unexpected
-        // User-Agents with a 403 — fetch with a desktop-browser UA so the
-        // byte-cache + passthrough are accepted (the proxy's reason to exist).
-        let http = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
-        let http_v4 = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
-        let http_v6 = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-            .local_address(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED))
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
+        let v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let http = client_from(v4).build().unwrap_or_default();
+        let failed = |e: reqwest::Error| Error::new(format!("radio: http client: {e}"));
+        let http_v4 = stream_client(v4).map_err(failed)?;
+        let http_v6 = stream_client(IpAddr::V6(Ipv6Addr::UNSPECIFIED)).map_err(failed)?;
+        let own_host = format!("127.0.0.1:{port}");
+        let key = address::new_key();
         let resolver = Arc::new(YtdlResolver {
             rt: rt.clone(),
             http,
             http_v4,
             http_v6,
             port,
+            prefix: format!("http://{own_host}/{key}/"),
             cache: Mutex::new(HashMap::new()),
             playlist_cache: Mutex::new(HashMap::new()),
             byte_cache: Mutex::new(ByteCacheMap::default()),
@@ -211,13 +222,16 @@ impl YtdlResolver {
             last_segment_at: Mutex::new(HashMap::new()),
         });
 
-        let app = Router::new()
+        let routes = Router::new()
             .route("/stream", get(stream_handler))
             .route("/dash", get(dash_handler))
             .route("/hls/master", get(hls_master_handler))
             .route("/hls/sub", get(hls_sub_handler))
             .route("/proxy_segment/*path", get(proxy_segment_handler))
             .with_state(resolver.clone());
+        let app = Router::new()
+            .nest(&format!("/{key}"), routes)
+            .layer(middleware::from_fn_with_state(own_host, address::only_own_host));
         rt.spawn(async move {
             match tokio::net::TcpListener::from_std(listener) {
                 Ok(l) => {
@@ -236,8 +250,9 @@ impl YtdlResolver {
         self.port
     }
 
-    fn proxy_prefix(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.port)
+    /// The address of `path` on the local proxy.
+    fn own_url(&self, path: &str) -> String {
+        format!("{}{path}", self.prefix)
     }
 
     /// Resolves the underlying stream URL (HLS manifest, `/dash` proxy URL, or a
@@ -280,7 +295,7 @@ impl YtdlResolver {
                     self.live_dash.lock().insert(video_id.to_string(), dash.to_string());
                     self.live_dash_body.lock().remove(video_id);
                     let track = ResolvedTrack {
-                        url: format!("http://127.0.0.1:{}/dash?id={}", self.port, video_id),
+                        url: self.own_url(&format!("dash?id={video_id}")),
                         is_live: false,
                     };
                     self.store_track(video_id, &track);
@@ -431,7 +446,7 @@ impl YtdlResolver {
                 .and_modify(|b| *b = url.to_string())
                 .or_insert_with(|| url.to_string());
             let hex_url = to_hex(url.as_bytes());
-            format!("<BaseURL{}>http://127.0.0.1:{}/proxy_segment/{}/</BaseURL>", attrs, self.port, hex_url)
+            format!("<BaseURL{}>{}</BaseURL>", attrs, self.own_url(&format!("proxy_segment/{hex_url}/")))
         }).into_owned();
         let fixed = Bytes::from(fixed.into_bytes());
         self.live_dash_body.lock().insert(
@@ -483,17 +498,17 @@ impl StreamResolver for YtdlResolver {
     /// the local `/stream` proxy. (Go `Resolve`.)
     async fn resolve(&self, video_id: &str, force_refresh: bool) -> Result<ResolvedTrack> {
         let track = self.resolve_direct(video_id, force_refresh).await?;
-        if self.port == 0 || track.url.starts_with(&self.proxy_prefix()) {
+        if self.port == 0 || track.url.starts_with(&self.prefix) {
             return Ok(track);
         }
         if track.is_live {
             return Ok(ResolvedTrack {
-                url: format!("http://127.0.0.1:{}/hls/master?id={}", self.port, video_id.trim()),
+                url: self.own_url(&format!("hls/master?id={}", video_id.trim())),
                 is_live: true,
             });
         }
         Ok(ResolvedTrack {
-            url: format!("http://127.0.0.1:{}/stream?id={}", self.port, video_id.trim()),
+            url: self.own_url(&format!("stream?id={}", video_id.trim())),
             is_live: false,
         })
     }
@@ -799,6 +814,13 @@ struct HlsSubParam {
     url: Option<String>,
 }
 
+/// The log line tells a new server name of YouTube from other failures; the address
+/// stays out of it.
+fn not_a_stream() -> Response {
+    log::warn!("[radio] proxy: refused an address that is not a stream of YouTube");
+    error_response(StatusCode::BAD_REQUEST, "not a stream address")
+}
+
 async fn hls_master_handler(
     State(r): State<Arc<YtdlResolver>>,
     Query(q): Query<IdParam>,
@@ -831,7 +853,7 @@ async fn hls_master_handler(
         let trimmed = line.trim();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let hex_url = to_hex(trimmed.as_bytes());
-            new_lines.push(format!("http://127.0.0.1:{}/hls/sub?id={}&url={}", r.port, id, hex_url));
+            new_lines.push(r.own_url(&format!("hls/sub?id={id}&url={hex_url}")));
         } else {
             new_lines.push(line.to_string());
         }
@@ -862,6 +884,9 @@ async fn hls_sub_handler(
         Ok(u) => u,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid UTF-8 in url"),
     };
+    if !address::is_stream(&real_url) {
+        return not_a_stream();
+    }
 
     let client = r.client_for_url(&real_url);
     let resp = match client.get(&real_url)
@@ -884,7 +909,7 @@ async fn hls_sub_handler(
         let trimmed = line.trim();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let hex_url = to_hex(trimmed.as_bytes());
-            new_lines.push(format!("http://127.0.0.1:{}/proxy_segment/{}", r.port, hex_url));
+            new_lines.push(r.own_url(&format!("proxy_segment/{hex_url}")));
         } else {
             new_lines.push(line.to_string());
         }
@@ -936,6 +961,9 @@ async fn proxy_segment_handler(
         final_url.push_str(query);
     }
 
+    if !address::is_stream(&final_url) {
+        return not_a_stream();
+    }
     r.proxy_segment(&headers, &final_url).await
 }
 
@@ -949,12 +977,7 @@ impl YtdlResolver {
                     println!("[Proxy] client_for_url: returning cached client for local IPv6 address {}", ip);
                     return client.clone();
                 }
-                match reqwest::Client::builder()
-                    .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .local_address(ip)
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                {
+                match stream_client(ip) {
                     Ok(client) => {
                         println!("[Proxy] client_for_url: successfully created and cached client bound to local IPv6 address {}", ip);
                         map.insert(ip, client.clone());
@@ -1456,6 +1479,80 @@ impl futures_util::Stream for ReceiverStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that only counts what reaches it. `/away` leads to `/there`.
+    async fn counting_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = asked.clone();
+        let app = Router::new().fallback(move |uri: axum::http::Uri| async move {
+            log.lock().push(uri.path().to_string());
+            let mut answer = Response::builder();
+            if uri.path() == "/away" {
+                answer = answer.status(StatusCode::FOUND).header(header::LOCATION, "/there");
+            }
+            answer.body(Body::empty()).unwrap()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (server, asked)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_proxy_answers_only_with_its_key_and_its_own_host() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let status = |url: String, host: Option<&'static str>| {
+            let mut request = client.get(url);
+            if let Some(host) = host {
+                request = request.header(header::HOST, host);
+            }
+            async move { request.send().await.unwrap().status() }
+        };
+        let origin = format!("http://127.0.0.1:{}", resolver.port());
+        let other = YtdlResolver::new(Handle::current()).unwrap();
+        let other_key = other.prefix.split('/').nth(3).unwrap().to_string();
+        // Without an id or with an address that is no hex a handler answers 400: the
+        // request came through.
+        for path in ["stream", "dash", "hls/master", "hls/sub", "proxy_segment/x"] {
+            assert_eq!(status(resolver.own_url(path), None).await, StatusCode::BAD_REQUEST, "{path}");
+            for wrong in [format!("{origin}/{path}"), format!("{origin}/{other_key}/{path}")] {
+                assert_eq!(status(wrong, None).await, StatusCode::NOT_FOUND, "{path}");
+            }
+            for host in ["example.com", "localhost", "127.0.0.1", "127.0.0.1:1"] {
+                assert_eq!(status(resolver.own_url(path), Some(host)).await, StatusCode::FORBIDDEN, "{path} {host}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_proxy_fetches_only_from_the_stream_servers() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let (server, asked) = counting_server().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for bad in [
+            format!("{server}/a"),
+            server.replace("http:", "https:"),
+            "http://rr1---sn-abc.googlevideo.com/a".to_string(),
+            "https://203.0.113.5/".to_string(),
+        ] {
+            let hex = to_hex(bad.as_bytes());
+            for path in [
+                format!("hls/sub?id=a&url={hex}"),
+                format!("proxy_segment/{hex}"),
+                format!("proxy_segment/{hex}/sq/1/lmt/1"),
+            ] {
+                let answer = client.get(resolver.own_url(&path)).send().await.unwrap();
+                assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{bad} {path}");
+                assert_eq!(answer.text().await.unwrap(), "not a stream address");
+            }
+        }
+        assert!(asked.lock().is_empty(), "{:?}", asked.lock());
+
+        let client = resolver.client_for_url("https://a.googlevideo.com/a");
+        assert!(client.get(format!("{server}/away")).send().await.unwrap_err().is_redirect());
+        assert_eq!(*asked.lock(), ["/away"]);
+    }
 
     /// The player asks for the next segment within moments of the first one, so the
     /// segments it needs first have to come first.
