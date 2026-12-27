@@ -72,7 +72,7 @@ Download from the [Releases](../../releases/latest) page:
 | Fedora / RHEL | `clawdpanel-*.x86_64.rpm` | `sudo dnf install ./clawdpanel-*.x86_64.rpm` |
 | Any Linux (portable) | `ClawdPanel-x86_64.AppImage` | `chmod +x ClawdPanel-x86_64.AppImage && ./ClawdPanel-x86_64.AppImage` |
 
-Installers set Claude Code's `statusLine` when you have none and remove it on uninstall. A status line of your own is never changed. With the AppImage, set it by hand: see [How live usage capture works](#live-usage-capture).
+Installers set Claude Code's `statusLine` when you have none and remove it on uninstall. A status line of your own is never changed. With the AppImage, turn it on in the settings: see [How live usage capture works](#live-usage-capture).
 
 <details>
 <summary><strong>First-launch security warnings (unsigned v2)</strong></summary>
@@ -271,7 +271,7 @@ Auto-created on first run:
 
 ClawdPanel reads `rate_limits.json` in each account's Claude folder, which a Claude Code status line command writes. Installers add that command to `settings.json` in the default Claude folder (`.claude` in your home folder) only when it has no `statusLine`, and uninstall removes only that command, from that folder. Other keys are preserved.
 
-For every other account, and if you built from source or use the AppImage, turn it on in the app: **Settings → ACCOUNTS → USAGE**. It shows the file and the exact change first and writes only after a second click. The rest of the file stays as it is, a copy of the old one is kept beside it, and a status line of your own is never replaced. **TURN OFF** takes the command out again; do that for the other accounts before you uninstall. Settings reads the file only to show whether capture is on.
+For every other account, and if you built from source or use the AppImage, turn it on in the app: **Settings → ACCOUNTS → USAGE**. It shows the file and the exact change first and writes only after a second click. The rest of the file stays as it is, a copy of the old one is kept beside it, and a status line of your own is never replaced. These copies (`settings.json.before-clawdpanel-1` and so on) stay until you delete them, and they hold what the file held, keys included. **TURN OFF** takes the command out again; do that for the other accounts before you uninstall. Settings reads the file only to show whether capture is on.
 
 By hand, it is this in the `settings.json` of the account's folder:
 

@@ -11,7 +11,7 @@
 //! the background poll loop also reads lives in [`Shared`] behind `Mutex`/atomic.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{is_separator, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -90,12 +90,17 @@ impl UiState {
     }
 }
 
-/// The folder a configured path stands for: an empty one is the default folder.
+/// The folder a configured path stands for: an empty one is the default folder, and a
+/// leading `~` is the home folder, as the field's hint shows it.
 fn account_path(path: &str) -> PathBuf {
+    let default = clawdpanel_claude_core::default_account_path();
     if path.is_empty() {
-        clawdpanel_claude_core::default_account_path().unwrap_or_else(|| PathBuf::from(".claude"))
-    } else {
-        PathBuf::from(path)
+        return default.unwrap_or_else(|| PathBuf::from(".claude"));
+    }
+    let below_home = path.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(is_separator));
+    match (below_home, default.as_deref().and_then(Path::parent)) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches(is_separator)),
+        _ => PathBuf::from(path),
     }
 }
 
@@ -225,6 +230,16 @@ fn change_text(change: &Change) -> String {
     };
     let text = lines("-", &change.removed) + &lines("+", &change.added);
     text.trim_end().to_string()
+}
+
+/// A path as the user knows it. On Windows a resolved path begins with `\\?\`, or with
+/// `\\?\UNC\` for a folder in the network.
+fn shown_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.strip_prefix(r"UNC\").map_or_else(|| rest.to_string(), |share| format!(r"\\{share}")),
+        None => text,
+    }
 }
 
 /// Opens (creating on first use) the settings window, refreshing its data and
@@ -493,13 +508,17 @@ fn build_window(ui: &Rc<UiState>) -> Result<SettingsWindow, slint::PlatformError
             let on = capture::status(&folder) != Ok(Capture::On);
             match capture::plan(&folder, on) {
                 Ok(change) => {
-                    s.set_capture_file(change.file.display().to_string().into());
+                    s.set_capture_file(shown_path(&change.file).into());
                     s.set_capture_change(change_text(&change).into());
                     s.set_capture_note("Nothing is written yet. The rest of the file stays as it is, and a copy of it is kept beside it.".into());
                     s.set_capture_open(true);
                     *ui.capture.borrow_mut() = Some(change);
                 }
-                Err(e) => s.set_capture_note(e.into()),
+                Err(e) => {
+                    // The file is not as it was when the window showed it.
+                    show_capture(&ui, &sw);
+                    s.set_capture_note(e.into());
+                }
             }
         });
     }
@@ -510,7 +529,7 @@ fn build_window(ui: &Rc<UiState>) -> Result<SettingsWindow, slint::PlatformError
             let Some(sw) = weak.upgrade() else { return };
             let Some(change) = ui.capture.borrow_mut().take() else { return };
             let note = match change.write() {
-                Ok(Some(copy)) => format!("Written. The old file is kept as {}", copy.display()),
+                Ok(Some(copy)) => format!("Written. The old file is kept as {}", shown_path(&copy)),
                 Ok(None) => "Written.".to_string(),
                 Err(e) => e,
             };
@@ -770,6 +789,20 @@ mod tests {
     }
 
     #[test]
+    fn a_path_is_shown_as_the_user_knows_it() {
+        for (path, shown) in [
+            (r"\\?\C:\logins\settings.json", r"C:\logins\settings.json"),
+            (r"\\?\UNC\server\share\settings.json", r"\\server\share\settings.json"),
+            (r"\\server\share\settings.json", r"\\server\share\settings.json"),
+            ("/data/settings.json", "/data/settings.json"),
+        ] {
+            assert_eq!(shown_path(Path::new(path)), shown);
+        }
+        #[cfg(windows)]
+        assert!(!shown_path(&std::env::temp_dir().canonicalize().unwrap()).contains('?'));
+    }
+
+    #[test]
     fn an_empty_account_path_is_the_default_folder_everywhere() {
         let mut cfg = config::defaults();
         cfg.accounts = vec![clawdpanel_types::Account { name: "work".into(), path: String::new() }];
@@ -780,5 +813,20 @@ mod tests {
         assert_eq!(account_folders(&cfg).0[0].path, active.path);
         cfg.active_account = 7;
         assert_eq!(active_account_sel(&cfg).name, "main");
+    }
+
+    #[test]
+    fn a_tilde_stands_for_the_home_folder() {
+        let default = account_path("");
+        let home = default.parent().unwrap();
+        assert!(home.is_absolute());
+        assert_eq!(account_path("~"), home);
+        for separator in ['/', std::path::MAIN_SEPARATOR] {
+            assert_eq!(account_path(&format!("~{separator}.claude")), default);
+            assert_eq!(account_path(&format!("~{separator}logins{separator}work")), home.join("logins").join("work"));
+        }
+        for as_it_is in ["~other", "/data/~", "logins"] {
+            assert_eq!(account_path(as_it_is), PathBuf::from(as_it_is));
+        }
     }
 }
