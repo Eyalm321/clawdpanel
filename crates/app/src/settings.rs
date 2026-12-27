@@ -11,7 +11,7 @@
 //! the background poll loop also reads lives in [`Shared`] behind `Mutex`/atomic.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{is_separator, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -90,12 +90,17 @@ impl UiState {
     }
 }
 
-/// The folder a configured path stands for: an empty one is the default folder.
+/// The folder a configured path stands for: an empty one is the default folder, and a
+/// leading `~` is the home folder, as the field's hint shows it.
 fn account_path(path: &str) -> PathBuf {
+    let default = clawdpanel_claude_core::default_account_path();
     if path.is_empty() {
-        clawdpanel_claude_core::default_account_path().unwrap_or_else(|| PathBuf::from(".claude"))
-    } else {
-        PathBuf::from(path)
+        return default.unwrap_or_else(|| PathBuf::from(".claude"));
+    }
+    let below_home = path.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(is_separator));
+    match (below_home, default.as_deref().and_then(Path::parent)) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches(is_separator)),
+        _ => PathBuf::from(path),
     }
 }
 
@@ -780,5 +785,20 @@ mod tests {
         assert_eq!(account_folders(&cfg).0[0].path, active.path);
         cfg.active_account = 7;
         assert_eq!(active_account_sel(&cfg).name, "main");
+    }
+
+    #[test]
+    fn a_tilde_stands_for_the_home_folder() {
+        let default = account_path("");
+        let home = default.parent().unwrap();
+        assert!(home.is_absolute());
+        assert_eq!(account_path("~"), home);
+        for separator in ['/', std::path::MAIN_SEPARATOR] {
+            assert_eq!(account_path(&format!("~{separator}.claude")), default);
+            assert_eq!(account_path(&format!("~{separator}logins{separator}work")), home.join("logins").join("work"));
+        }
+        for as_it_is in ["~other", "/data/~", "logins"] {
+            assert_eq!(account_path(as_it_is), PathBuf::from(as_it_is));
+        }
     }
 }
