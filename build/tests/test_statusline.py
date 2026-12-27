@@ -114,7 +114,7 @@ class Steps:
         self.assert_unchanged("install", {**OTHER_KEYS, "statusLine": self.ours()})
 
     def test_uninstall_removes_ours(self):
-        before = json.dumps({**OTHER_KEYS, "statusLine": self.ours()}).encode()
+        before = json.dumps({**OTHER_KEYS, "statusLine": self.ours()}, ensure_ascii=False).encode()
         after, _ = self.step("uninstall", before)
         self.assertEqual(json.loads(after), OTHER_KEYS)
 
@@ -134,11 +134,14 @@ class Steps:
         after, _ = self.step("uninstall", old)
         self.assertEqual(json.loads(after), OTHER_KEYS)
         self.assert_unchanged("uninstall", {**OTHER_KEYS, "statuslineCommand": "mine"})
+        self.assert_unchanged("install", {**OTHER_KEYS, "statusLine": ours, "statuslineCommand": "mine"})
 
     def test_a_file_that_is_no_json_object_is_left(self):
-        for text in (b"{ not json", b"[1, 2]"):
+        # The last one is Latin-1, not UTF-8.
+        for text in (b"{ not json", b"[1, 2]", b'{"note": "caf\xe9"}'):
             for mode in ("install", "uninstall"):
-                self.assert_unchanged(mode, text)
+                output = self.assert_unchanged(mode, text)
+                self.assertNotIn("Traceback", output)
 
 
 class Linux(Steps, unittest.TestCase):

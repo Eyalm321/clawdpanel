@@ -50,7 +50,7 @@ if os.path.exists(path):
         if not isinstance(settings, dict):
             print(f"ClawdPanel: {path} is not a JSON object; skipping.", file=sys.stderr)
             sys.exit(0)
-    except json.JSONDecodeError as e:
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
         print(f"ClawdPanel: {path} is not valid JSON ({e}); skipping.", file=sys.stderr)
         sys.exit(0)
 
