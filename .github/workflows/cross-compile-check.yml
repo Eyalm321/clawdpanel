@@ -66,5 +66,8 @@ jobs:
       - name: Platform tests
         run: cargo test -p clawdpanel-platform-shell
 
+      - name: Radio tests
+        run: cargo test -p clawdpanel-media -- --nocapture
+
       - name: App tests, docking included
         run: cargo test -p clawdpanel-app -- --nocapture

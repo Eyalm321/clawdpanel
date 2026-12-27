@@ -187,16 +187,10 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = &reveal_slot;
 
-    wire_interactions(&w, &ui, reveal_slot.clone());
+    // Before the wiring below, which shows the radio only if it runs.
+    radio::start(&w, &ui);
 
-    // Radio playback engine (S7): only stood up when the Radio feature is on,
-    // mirroring Go's `initAudio`. Held for the session (drop tears down the
-    // runtime + gstreamer bus thread).
-    let _radio = if ui.cfg.borrow().features.radio {
-        radio::setup(&w, &ui)
-    } else {
-        None
-    };
+    wire_interactions(&w, &ui, reveal_slot.clone());
 
     spawn_bar_engine(w.as_weak(), ui.shared.clone());
 

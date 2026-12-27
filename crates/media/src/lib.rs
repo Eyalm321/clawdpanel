@@ -13,6 +13,7 @@
 //! * `channel` — finds the live video a default station plays today.
 //! * [`proxy`] — the local HTTP proxy + VOD byte-cache.
 //! * [`staticize`] — the live-DASH staticizer (the "playing but silent" fix).
+//! * `live` — reads a staticized window frame by frame, for Windows.
 
 pub mod backend;
 mod channel;
@@ -21,6 +22,8 @@ pub mod engine;
 pub mod error;
 pub mod event;
 pub mod format;
+#[cfg(any(windows, test))]
+mod live;
 pub mod parse;
 pub mod player;
 pub mod proxy;
