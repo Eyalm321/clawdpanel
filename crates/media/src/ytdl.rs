@@ -30,7 +30,7 @@ use regex::{Captures, Regex};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::runtime::Handle;
-use tokio::sync::SemaphorePermit;
+use tokio::sync::{watch, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use rusty_ytdl::search::{Playlist, PlaylistSearchOptions};
@@ -678,7 +678,7 @@ impl YtdlResolver {
         let status = upstream.status();
         println!("[Passthrough] status response: {}", status);
         if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
-            let body_text = upstream.text().await.unwrap_or_else(|_| "failed to read body".to_string());
+            let body_text = limit::error_text(upstream).await;
             println!("[Passthrough] error body: {}", body_text);
             return error_response(status, &body_text);
         }
@@ -843,7 +843,7 @@ async fn hls_master_handler(
     if resp.status() != StatusCode::OK {
         return error_response(resp.status(), "failed to fetch HLS master manifest");
     }
-    let text = match resp.text().await {
+    let text = match limit::text(resp, MAX_ANSWER).await {
         Ok(t) => t,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
@@ -899,7 +899,7 @@ async fn hls_sub_handler(
     if resp.status() != StatusCode::OK {
         return error_response(resp.status(), "failed to fetch HLS sub-playlist");
     }
-    let text = match resp.text().await {
+    let text = match limit::text(resp, MAX_ANSWER).await {
         Ok(t) => t,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
@@ -1183,6 +1183,25 @@ impl YtdlResolver {
         None
     }
 
+    /// Takes the fetch that `rx` listens to out of the cache. Another one for the same
+    /// segment may have taken its place there and stays.
+    fn forget_fetch(&self, url: &str, rx: &watch::Receiver<SegmentStatus>) {
+        let mut cache = self.segment_cache.lock();
+        let same = cache.get(url).is_some_and(|entry| {
+            matches!(&entry.state, SegmentState::InFlight(entry_rx) if entry_rx.same_channel(rx))
+        });
+        if same {
+            cache.remove(url);
+        }
+    }
+
+    /// Those who wait are told last: they fetch the segment anew, and must not find
+    /// the failed fetch.
+    fn fetch_failed(&self, url: &str, tx: &watch::Sender<SegmentStatus>) {
+        self.forget_fetch(url, &tx.subscribe());
+        let _ = tx.send(SegmentStatus::Failed);
+    }
+
     /// The read-ahead comes with its upstream slot; the player, without one, gets its
     /// own here.
     async fn fetch_or_await_segment(
@@ -1247,13 +1266,7 @@ impl YtdlResolver {
                         return Ok(bytes);
                     }
                     println!("[ProxySegment] In-flight request failed. Removing from cache and retrying upstream fetch directly.");
-                    let mut cache = self.segment_cache.lock();
-                    let same = cache.get(url).is_some_and(|entry| {
-                        matches!(&entry.state, SegmentState::InFlight(entry_rx) if entry_rx.same_channel(&rx))
-                    });
-                    if same {
-                        cache.remove(url);
-                    }
+                    self.forget_fetch(url, &rx);
                 }
                 None => {
                     // Initialize in-flight state
@@ -1303,8 +1316,7 @@ impl YtdlResolver {
                             Ok(u) => u,
                             Err(e) => {
                                 println!("[ProxySegment] upstream send error: {}", e);
-                                let _ = tx.send(SegmentStatus::Failed);
-                                self.segment_cache.lock().remove(url);
+                                self.fetch_failed(url, &tx);
                                 return Err(e.to_string());
                             }
                         };
@@ -1351,10 +1363,9 @@ impl YtdlResolver {
                             }
                         }
                         if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
-                            let body_text = upstream.text().await.unwrap_or_else(|_| "failed to read body".to_string());
+                            let body_text = limit::error_text(upstream).await;
                             println!("[ProxySegment] upstream error body (after {attempt} retries): {}", body_text);
-                            let _ = tx.send(SegmentStatus::Failed);
-                            self.segment_cache.lock().remove(url);
+                            self.fetch_failed(url, &tx);
                             return Err(format!("upstream returned error status: {}", status));
                         }
 
@@ -1362,8 +1373,7 @@ impl YtdlResolver {
                             Ok(b) => break b,
                             Err(e) => {
                                 println!("[ProxySegment] upstream bytes read error: {}", e);
-                                let _ = tx.send(SegmentStatus::Failed);
-                                self.segment_cache.lock().remove(url);
+                                self.fetch_failed(url, &tx);
                                 return Err(e.to_string());
                             }
                         }
@@ -1396,14 +1406,18 @@ impl YtdlResolver {
 /// until the player's next request starts it again.
 async fn read_ahead_slot() -> Option<SemaphorePermit<'static>> {
     for _ in 0..200 {
-        if UPSTREAM_SEM.available_permits() > 1 {
-            if let Ok(slot) = UPSTREAM_SEM.try_acquire() {
-                return Some(slot);
-            }
+        if let Some(slot) = slot_beside_a_free_one(&UPSTREAM_SEM) {
+            return Some(slot);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     None
+}
+
+/// Takes two slots in one step and gives one back. Looking first and then taking one
+/// would let two stations take the last two.
+fn slot_beside_a_free_one(slots: &Semaphore) -> Option<SemaphorePermit<'_>> {
+    slots.try_acquire_many(2).ok()?.split(1)
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -1607,12 +1621,55 @@ mod tests {
     }
 
     #[test]
+    fn the_read_ahead_never_takes_the_last_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // With two slots, no more than one may ever be in use.
+        let (slots, used, taken) = (Semaphore::new(2), AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        if let Some(slot) = slot_beside_a_free_one(&slots) {
+                            assert_eq!(used.fetch_add(1, Ordering::SeqCst), 0);
+                            taken.fetch_add(1, Ordering::SeqCst);
+                            used.fetch_sub(1, Ordering::SeqCst);
+                            drop(slot);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(taken.into_inner() > 0);
+        assert_eq!(slots.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_takes_only_itself_out_of_the_cache() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let in_flight = |rx: &watch::Receiver<SegmentStatus>| SegmentEntry {
+            state: SegmentState::InFlight(rx.clone()),
+            at: Instant::now(),
+        };
+        let (failed, waiting) = watch::channel(SegmentStatus::Pending);
+        let (_newer, newer) = watch::channel(SegmentStatus::Pending);
+
+        resolver.segment_cache.lock().insert("a".into(), in_flight(&waiting));
+        resolver.fetch_failed("a", &failed);
+        assert!(!resolver.segment_cache.lock().contains_key("a"));
+        assert!(matches!(&*waiting.borrow(), SegmentStatus::Failed));
+
+        resolver.segment_cache.lock().insert("a".into(), in_flight(&newer));
+        resolver.fetch_failed("a", &failed);
+        assert!(resolver.segment_cache.lock().contains_key("a"));
+    }
+
+    #[test]
     #[ignore]
     fn test_fetch_segment() {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let _resolver = YtdlResolver::new(tokio::runtime::Handle::current()).unwrap();
-            let video = Video::new("X4VbdwhkE10").unwrap();
+            let video = Video::new("4xDzrJKXOOY").unwrap();
             let info = video.get_info().await.unwrap();
             println!("Parsed DASH Manifest URL: {:?}", info.dash_manifest_url);
             println!("Parsed HLS Manifest URL: {:?}", info.hls_manifest_url);
@@ -1724,7 +1781,7 @@ mod tests {
     fn dump_formats() {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let video = Video::new("X4VbdwhkE10").unwrap();
+            let video = Video::new("4xDzrJKXOOY").unwrap();
             match video.get_info().await {
                 Ok(info) => {
                     eprintln!("dash={:?} hls={:?} formats={}", info.dash_manifest_url.as_ref(), info.hls_manifest_url.as_ref(), info.formats.len());
@@ -1838,8 +1895,7 @@ mod tests {
     #[ignore = "network: live YouTube extraction; hardcoded live id rotates"]
     async fn test_print_staticized_manifest() {
         let resolver = YtdlResolver::new(tokio::runtime::Handle::current()).unwrap();
-        // A LOFI Girl-style live id (rotates over time; jfKfPfyJRdk ended 2026-05).
-        let track = resolver.resolve("X4VbdwhkE10", true).await.unwrap();
+        let track = resolver.resolve("4xDzrJKXOOY", true).await.unwrap();
         println!("Resolved track URL: {}", track.url);
 
         let client = reqwest::Client::new();

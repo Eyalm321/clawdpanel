@@ -25,6 +25,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// rate.
 const AAC_LC: &str = "mp4a.40.2";
 
+/// The most frames taken from one segment, minutes of sound. A real one has about 200.
+const MAX_FRAMES: usize = 10_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     pub rate: u32,
@@ -378,6 +381,9 @@ fn cut(
             *left = left
                 .checked_sub(end - at)
                 .ok_or_else(|| Error::new("live segment: more sound than bytes"))?;
+            if frames.len() == MAX_FRAMES {
+                return Err(Error::new("live segment: too many frames"));
+            }
             frames.push(segment.slice(at..end));
             at = end;
         }
@@ -514,6 +520,32 @@ mod tests {
         many.extend_from_slice(&segment[moof.body.end..]);
         let error = Cutter::default().frames(&many.into()).unwrap_err().0;
         assert!(error.contains("more sound than bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_segment_of_countless_tiny_frames_is_an_error() {
+        fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&(body.len() as u32 + 8).to_be_bytes()[..], kind, body].concat()
+        }
+        let segment = tone(6);
+        let parts = boxes(&segment, 0..segment.len()).unwrap();
+        let moov = parts.iter().find(|b| &b.kind == b"moov").unwrap();
+        let id = read_header(&segment, moov.body.clone()).unwrap().id as u32;
+        let frames_of_one_byte = |count: usize| {
+            // The frame size stands in the tfhd box, and the frames start at the moof box.
+            let tfhd = [0x10, id, 1].map(u32::to_be_bytes).concat();
+            let trun = [0, count as u32].map(u32::to_be_bytes).concat();
+            let traf = [mp4_box(b"tfhd", &tfhd), mp4_box(b"trun", &trun)].concat();
+            let made = [
+                segment[moov.start..moov.body.end].to_vec(),
+                mp4_box(b"moof", &mp4_box(b"traf", &traf)),
+                mp4_box(b"mdat", &vec![0; count]),
+            ];
+            Cutter::default().frames(&made.concat().into())
+        };
+        assert_eq!(frames_of_one_byte(MAX_FRAMES).unwrap().len(), MAX_FRAMES);
+        let error = frames_of_one_byte(MAX_FRAMES + 1).unwrap_err().0;
+        assert!(error.contains("too many frames"), "{error}");
     }
 
     #[test]
