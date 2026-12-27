@@ -266,6 +266,7 @@ export component SettingsWindow inherits Window {
                                     Glyph {
                                         text: Settings.accounts[Settings.acc-sel].name
                                             + " (" + Settings.accounts[Settings.acc-sel].path + ")";
+                                        width: min(self.preferred-width, parent.width);
                                         color: Theme.clay;
                                         overflow: elide;
                                     }
@@ -377,6 +378,7 @@ export component SettingsWindow inherits Window {
                                             ? "(none — click ADD)"
                                             : Settings.stations[Settings.st-sel].name
                                                 + " (" + Settings.stations[Settings.st-sel].items.length + " items)";
+                                        width: min(self.preferred-width, parent.width);
                                         color: Theme.clay;
                                         overflow: elide;
                                     }
