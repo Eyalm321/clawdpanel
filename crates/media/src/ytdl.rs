@@ -98,6 +98,7 @@ static UPSTREAM_SEM: Lazy<tokio::sync::Semaphore> = Lazy::new(|| {
 
 static RE_BASE_URL: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?s)<BaseURL\b([^>]*)>(.*?)</BaseURL>"#).unwrap());
 static RE_SQ: Lazy<Regex> = Lazy::new(|| Regex::new(r#"/sq/(\d+)/"#).unwrap());
+static RE_ITAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:/itag/|[?&]itag=)(\d+)").unwrap());
 
 #[derive(Clone, Debug)]
 enum SegmentStatus {
@@ -165,14 +166,14 @@ pub struct YtdlResolver {
     /// learned from real fetches. Prefetch probes only just past this so it doesn't
     /// storm googlevideo with 403s on not-yet-published future segments.
     max_served_sq: Mutex<HashMap<String, i64>>,
-    /// The CURRENT live-session segment BaseURL per video (the googlevideo prefix
-    /// before `sq/N/...`), refreshed on every manifest fetch/re-resolve. YouTube
+    /// The CURRENT live-session segment BaseURL per video and format (the googlevideo
+    /// prefix before `sq/N/...`), refreshed on every manifest fetch/re-resolve. YouTube
     /// rotates the live session (`ei`) every few minutes and 403s the old session's
     /// segment URLs even though they haven't expired. dashdemux2 keeps requesting
     /// segments off its loaded (now-stale) window; we transparently re-point each
     /// fetch at this current BaseURL (keeping the content-addressed `sq/N/lmt/M`
     /// suffix), so a session rotation never reaches the player as a 403/jump.
-    current_baseurl: Mutex<HashMap<String, String>>,
+    current_baseurl: Mutex<HashMap<(String, String), String>>,
     /// Videos with a running background session-refresher (spawn-once guard).
     refresher_running: Mutex<std::collections::HashSet<String>>,
     /// Last time a segment was served per video — lets the refresher self-stop when
@@ -446,7 +447,6 @@ impl YtdlResolver {
             let url = caps[2].trim();
             // Remember this fetch's session BaseURL as the current one, so segment
             // fetches off a now-stale window get re-pointed here (see remap below).
-            // First (audio) BaseURL wins — video sets are already stripped.
             self.set_current_baseurl(video_id, url);
             let hex_url = to_hex(url.as_bytes());
             format!("<BaseURL{}>{}</BaseURL>", attrs, self.own_url(&format!("proxy_segment/{hex_url}/")))
@@ -1040,17 +1040,19 @@ impl YtdlResolver {
     fn remap_to_current_session(&self, url: &str) -> String {
         let Some(idx) = url.find("sq/") else { return url.to_string() };
         let Some(vid) = parse_video_id(url) else { return url.to_string() };
-        let Some(base) = self.current_baseurl.lock().get(&vid).cloned() else {
+        let Some(base) = self.current_baseurl.lock().get(&(vid, itag(url))).cloned() else {
             return url.to_string();
         };
         format!("{}/{}", base.trim_end_matches('/'), &url[idx..])
     }
 
-    /// Takes the segment base that a manifest names, if it is one of the stream servers.
+    /// Takes a segment base that a manifest names, for its own format, if it is one
+    /// of the stream servers.
     fn set_current_baseurl(&self, video_id: &str, base: &str) -> bool {
         let taken = takes(base);
         if taken {
-            self.current_baseurl.lock().insert(video_id.to_string(), base.to_string());
+            let stream = (video_id.to_string(), itag(base));
+            self.current_baseurl.lock().insert(stream, base.to_string());
         }
         taken
     }
@@ -1105,12 +1107,18 @@ impl YtdlResolver {
     /// 403, which usually means the session just rotated).
     async fn refresh_session(self: &Arc<Self>, video_id: &str) {
         if let Some(fresh) = self.reresolve_dash(video_id).await {
-            if let Some(body) = self.fetch_manifest(&fresh).await {
-                let text = String::from_utf8_lossy(&body);
-                if let Some(caps) = RE_BASE_URL.captures(&text) {
-                    if self.set_current_baseurl(video_id, caps[2].trim()) {
-                        println!("[radio] session refresh: BaseURL updated for {}", video_id);
-                    }
+            self.take_session(video_id, &fresh).await;
+        }
+    }
+
+    /// Takes the segment bases of the live session that this manifest names.
+    async fn take_session(&self, video_id: &str, manifest_url: &str) {
+        if let Some(body) = self.fetch_manifest(manifest_url).await {
+            let text = String::from_utf8_lossy(&body);
+            for caps in RE_BASE_URL.captures_iter(&text) {
+                let base = caps[2].trim();
+                if self.set_current_baseurl(video_id, base) {
+                    println!("[radio] session refresh: BaseURL updated for {} itag {}", video_id, itag(base));
                 }
             }
         }
@@ -1149,14 +1157,19 @@ impl YtdlResolver {
             .and_then(|s| s.parse().ok()).unwrap_or(READAHEAD_DEPTH);
         let until = probe_ceil.map_or(sq_num + depth, |ceil| ceil.min(sq_num + depth));
         {
+            let new = ReadAhead { url: url.to_string(), sq: sq_num, next: sq_num + 1, until };
             let mut running = self.read_ahead.lock();
             if let Some(ahead) = running.get_mut(&vid) {
-                ahead.next = ahead.next.max(sq_num + 1);
-                ahead.until = ahead.until.max(until);
+                if itag(&ahead.url) == itag(url) {
+                    ahead.next = ahead.next.max(new.next);
+                    ahead.until = ahead.until.max(until);
+                } else {
+                    // The player changed the format, so the job goes on with that one.
+                    *ahead = new;
+                }
                 return;
             }
-            let ahead = ReadAhead { url: url.to_string(), sq: sq_num, next: sq_num + 1, until };
-            running.insert(vid.clone(), ahead);
+            running.insert(vid.clone(), new);
         }
         self.rt.spawn(Arc::clone(self).run_read_ahead(vid));
     }
@@ -1482,6 +1495,11 @@ fn parse_url_ip(url: &str) -> Option<std::net::IpAddr> {
     decoded.parse::<std::net::IpAddr>().ok()
 }
 
+/// The number YouTube gives the audio format of a segment address; empty without one.
+fn itag(url: &str) -> String {
+    RE_ITAG.captures(url).map_or_else(String::new, |caps| caps[1].to_string())
+}
+
 fn parse_video_id(url: &str) -> Option<String> {
     let id_str = if let Some(pos) = url.find("/id/") {
         &url[pos + 4..]
@@ -1622,8 +1640,42 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await });
             resolver.live_dash.lock().insert(video.to_string(), server);
             assert_eq!(resolver.serve_live_manifest(video).await.status(), StatusCode::OK);
-            assert_eq!(resolver.current_baseurl.lock().get(video).cloned(), kept, "{base}");
+            let stream = (video.to_string(), String::new());
+            assert_eq!(resolver.current_baseurl.lock().get(&stream).cloned(), kept, "{base}");
         }
+    }
+
+    /// A live manifest names a segment base for each audio format. A segment must
+    /// stay in its own format when it moves to a newer session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_segment_keeps_its_format_in_a_newer_session() {
+        let base = |session: &str, itag: u32| {
+            format!("https://rr1---sn-abc.googlevideo.com/videoplayback/ei/{session}/id/live.5/itag/{itag}/")
+        };
+        let app = Router::new().route(
+            "/:session",
+            get(move |AxumPath(session): AxumPath<String>| async move {
+                let bases = [139, 140].map(|itag| format!("<BaseURL>{}</BaseURL>", base(&session, itag)));
+                format!("<MPD>{}</MPD>", bases.concat())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        let check = |session: &str| {
+            for itag in [139, 140] {
+                let asked = format!("{}sq/7/lmt/1", base("old", itag));
+                let expected = format!("{}sq/7/lmt/1", base(session, itag));
+                assert_eq!(resolver.remap_to_current_session(&asked), expected);
+            }
+        };
+
+        resolver.live_dash.lock().insert("live".to_string(), format!("{server}/first"));
+        assert_eq!(resolver.serve_live_manifest("live").await.status(), StatusCode::OK);
+        check("first");
+        resolver.take_session("live", &format!("{server}/second")).await;
+        check("second");
     }
 
     /// The player asks for the next segment within moments of the first one, so the
@@ -1676,6 +1728,37 @@ mod tests {
         let second = order("second");
         let place = second.iter().position(|sq| *sq == 130).unwrap();
         assert!(place <= 2 * UPSTREAM_CONCURRENCY, "{second:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_read_ahead_follows_the_player_to_another_format() {
+        let asked: Arc<Mutex<Vec<(u32, i64)>>> = Arc::default();
+        let log = asked.clone();
+        let app = Router::new().route(
+            "/id/live/itag/:itag/sq/:sq/lmt/1",
+            get(move |AxumPath(segment): AxumPath<(u32, i64)>| async move {
+                log.lock().push(segment);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                "sound"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+
+        resolver.trigger_prefetch(&format!("{server}/id/live/itag/139/sq/100/lmt/1"));
+        resolver.trigger_prefetch(&format!("{server}/id/live/itag/140/sq/100/lmt/1"));
+        let count = |itag: u32| asked.lock().iter().filter(|(i, _)| *i == itag).count();
+        for _ in 0..200 {
+            if count(140) >= READAHEAD_DEPTH as usize {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(count(140), READAHEAD_DEPTH as usize);
+        // Only what was already on its way still comes in the old format.
+        assert!(count(139) < UPSTREAM_CONCURRENCY, "{}", count(139));
     }
 
     #[test]
