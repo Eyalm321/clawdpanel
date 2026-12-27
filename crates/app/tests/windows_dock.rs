@@ -221,7 +221,7 @@ fn bar_docks_reserves_its_space_and_gives_it_back() {
     unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
     wait_for("the app quit", || {
         let status = app.child.try_wait().unwrap();
-        (status.is_some(), format!("{status:?}"))
+        (status.is_some_and(|s| s.success()), format!("{status:?}"))
     });
     wait_for("the space given back", || {
         let free = primary().1;
