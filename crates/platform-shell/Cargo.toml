@@ -33,13 +33,14 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 x11rb = "0.13"
 gtk = "0.18"
 
-# Windows AppBar dock, window styles, monitor list and the single-instance lock
-# (creating an event needs `Win32_Security`).
+# Windows AppBar dock, window styles, monitor list, start on login and the
+# single-instance lock (creating an event needs `Win32_Security`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
