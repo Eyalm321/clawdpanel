@@ -10,10 +10,12 @@
 //! * [`station`] — the [`StationPlayer`] queue engine ([`TrackController`] seam).
 //! * [`resolver`] — the [`StreamResolver`]/[`PlaylistExpander`] seams + the
 //!   `rusty_ytdl` impl behind them (the XL extraction risk).
+//! * `channel` — finds the live video a default station plays today.
 //! * [`proxy`] — the local HTTP proxy + VOD byte-cache.
 //! * [`staticize`] — the live-DASH staticizer (the "playing but silent" fix).
 
 pub mod backend;
+mod channel;
 pub mod controller;
 pub mod engine;
 pub mod error;

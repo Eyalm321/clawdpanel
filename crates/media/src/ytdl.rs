@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use rusty_ytdl::search::{Playlist, PlaylistSearchOptions};
 use rusty_ytdl::{Video, VideoFormat, VideoOptions, RequestOptions};
 
+use crate::channel::{self, KnownStream};
 use crate::error::{Error, Result};
 use crate::event::ResolvedTrack;
 use crate::format::{pick_audio_index, FormatLike};
@@ -528,6 +529,29 @@ impl PlaylistExpander for YtdlResolver {
             PlaylistEntry { ids: ids.clone(), at: Instant::now() },
         );
         Ok(ids)
+    }
+
+    /// Looks the default stations up on their channel. Without an answer it gives the
+    /// newest id this version knows.
+    async fn current_id(&self, video_id: &str) -> String {
+        let Some(stream) = channel::known(video_id.trim()) else {
+            return video_id.to_string();
+        };
+        match self.find_on_channel(stream).await {
+            Ok(Some(id)) => return id,
+            Ok(None) => log::warn!("[radio] {video_id}: not among its channel's live videos"),
+            Err(e) => log::warn!("[radio] {video_id}: channel page: {e}"),
+        }
+        stream.newest_id().to_string()
+    }
+}
+
+impl YtdlResolver {
+    async fn find_on_channel(&self, stream: &KnownStream) -> reqwest::Result<Option<String>> {
+        // Without the cookie, YouTube asks for consent first in some countries.
+        let request = self.http.get(stream.page()).header(header::COOKIE, "SOCS=CAI");
+        let page = request.send().await?.error_for_status()?.text().await?;
+        Ok(stream.find(&page))
     }
 }
 
@@ -1594,6 +1618,30 @@ mod tests {
             Err(e) => {
                 panic!("Playlist::get failed: {:?}", e);
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "network: YouTube channel pages and live streams"]
+    async fn finds_and_resolves_every_default_station() {
+        let resolver = YtdlResolver::new(Handle::current()).unwrap();
+        // The first two are the ids of 2.2.13 and older, which are dead.
+        let ids = ["YmQ7jRgf4f0", "X4VbdwhkE10", "4xDzrJKXOOY", "A8jDx9TLMQc"];
+        let tasks = ids.map(|id| {
+            let resolver = resolver.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let now = resolver.find_on_channel(channel::known(id).unwrap()).await.unwrap();
+                println!("STATION {id} is {now:?}, found in {:?}", started.elapsed());
+                let track = resolver.resolve(&now.expect("not live"), true).await.unwrap();
+                // Only a live stream has a window to serve.
+                assert!(track.url.contains("/dash?id="), "{id}: {}", track.url);
+                let window = resolver.http.get(&track.url).send().await.unwrap();
+                assert!(window.status().is_success(), "{id}: {}", window.status());
+            })
+        });
+        for task in tasks {
+            task.await.unwrap();
         }
     }
 
