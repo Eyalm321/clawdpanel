@@ -17,13 +17,21 @@ use slint::ComponentHandle;
 
 use clawdpanel_claude_core::config;
 use clawdpanel_media::{has_multiple_tracks, EmitFn, Event, RadioEngine, State};
-use clawdpanel_ui::{BarWindow, RadioBridge};
+use clawdpanel_ui::{BarWindow, ClaudeBar, RadioBridge};
 
 use crate::settings::UiState;
 
-/// Builds the radio engine and wires the bridge. Returns the engine to keep it
-/// alive for the session, or `None` if radio is disabled / init fails.
-pub fn setup(w: &BarWindow, ui: &Rc<UiState>) -> Option<Rc<RadioEngine>> {
+/// Starts the radio if it is switched on and does not run yet, and tells the bar
+/// whether there is one. The bridge's callbacks keep the engine for the session.
+pub fn start(w: &BarWindow, ui: &Rc<UiState>) {
+    let bar = w.global::<ClaudeBar>();
+    if ui.cfg.borrow().features.radio && !bar.get_radio_ready() {
+        bar.set_radio_ready(setup(w, ui));
+    }
+}
+
+/// Builds the radio engine and wires the bridge. False when there is no player.
+fn setup(w: &BarWindow, ui: &Rc<UiState>) -> bool {
     let (stations, volume, active) = {
         let c = ui.cfg.borrow();
         (c.stations.clone(), c.radio_volume, c.active_station)
@@ -48,14 +56,14 @@ pub fn setup(w: &BarWindow, ui: &Rc<UiState>) -> Option<Rc<RadioEngine>> {
         Ok(e) => Rc::new(e),
         Err(e) => {
             eprintln!("[radio] engine init failed: {e}");
-            return None;
+            return false;
         }
     };
 
     let vol_pct = Rc::new(Cell::new(((volume * 100.0).round() as i32).clamp(0, 200)));
     init_bridge(w, ui, vol_pct.get());
-    wire_callbacks(w, ui, engine.clone(), active_atomic, vol_pct);
-    Some(engine)
+    wire_callbacks(w, ui, engine, active_atomic, vol_pct);
+    true
 }
 
 /// Maps one engine event onto the bridge (the `radio:state` handler). Progress

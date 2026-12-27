@@ -121,17 +121,19 @@ fn account_folders(cfg: &Config) -> (Vec<AccountFolder>, usize) {
 
 /// Pushes the feature flags onto the bar: per-segment visibility + the recomputed
 /// separator array (so a hidden segment never leaves a doubled/dangling "·").
+/// The radio shows only while its engine runs.
 pub fn apply_features_to_bar(bar: &BarWindow, f: &Features, hourly_gate: bool) {
     let g = bar.global::<ClaudeBar>();
+    let radio = f.radio && g.get_radio_ready();
     g.set_show_weekly(f.weekly_usage);
-    g.set_show_radio(f.radio);
+    g.set_show_radio(radio);
     g.set_show_monitor(f.monitor);
     g.set_show_theme(f.theme);
     g.set_feature_hourly(f.hourly_usage);
     let seps = bar::bar_separators(
         f.weekly_usage,
         hourly_gate && f.hourly_usage,
-        f.radio,
+        radio,
         f.monitor,
         f.theme,
     );
@@ -636,6 +638,7 @@ fn build_window(ui: &Rc<UiState>) -> Result<SettingsWindow, slint::PlatformError
             let features = ui.cfg.borrow().features.clone();
             let gate = ui.shared.hourly_gate.load(Ordering::Relaxed);
             if let Some(bar) = ui.bar.upgrade() {
+                crate::radio::start(&bar, &ui);
                 apply_features_to_bar(&bar, &features, gate);
             }
             if let Some(sw) = weak.upgrade() {
