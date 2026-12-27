@@ -1,5 +1,6 @@
 //! Windows audio backend: `Windows.Media.Playback.MediaPlayer`, the player that is
-//! part of Windows. It buffers, decodes AAC and reads HLS and DASH by itself.
+//! part of Windows. It buffers, decodes AAC and reads HLS by itself; the live radio
+//! comes from [`super::windows_live`].
 //!
 //! One worker thread owns the player and takes commands from a queue, so no call
 //! blocks the controller while a stream opens. Every `play` gets a ticket: an open
@@ -20,20 +21,21 @@ use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{IMediaPlaybackSource, MediaPlayer, MediaPlayerError};
 use windows::Media::Streaming::Adaptive::{AdaptiveMediaSource, AdaptiveMediaSourceCreationStatus};
 
+use super::windows_live::{self, LiveSource};
 use crate::error::{Error, Result};
 use crate::event::{Event, State};
 use crate::player::Player;
 
 /// How often the position is read while a track plays.
 const POLL_EVERY: Duration = Duration::from_millis(100);
-/// How often a manifest that is being opened is looked at.
-const OPEN_POLL: Duration = Duration::from_millis(20);
-/// A manifest that is not open by then counts as failed.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a stream that is being opened is looked at.
+pub(super) const OPEN_POLL: Duration = Duration::from_millis(20);
+/// A stream that is not open by then counts as failed.
+pub(super) const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// A track whose position stands still this long counts as failed.
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Windows counts time in steps of 100 ns.
-const TICKS_PER_SECOND: f64 = 10_000_000.0;
+pub(super) const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
 enum Command {
     Play { url: String, ticket: u64 },
@@ -148,6 +150,8 @@ struct Worker {
     progress: Progress,
     /// The handlers of the current track, to be taken off again.
     handlers: Option<(i64, i64)>,
+    /// What feeds the current track, if it is the live radio.
+    live: Option<LiveSource>,
 }
 
 impl Worker {
@@ -170,6 +174,7 @@ impl Worker {
             phase: Phase::Idle,
             progress: Progress::new(Instant::now()),
             handlers: None,
+            live: None,
         })
     }
 
@@ -245,9 +250,10 @@ impl Worker {
         }
         self.unload()?;
         self.send(Event::state(State::Loading));
-        let Some(source) = self.open(url, ticket)? else {
+        let Some((source, live)) = self.open(url, ticket)? else {
             return Ok(());
         };
+        self.live = live;
 
         self.ticket = ticket;
         let commands = self.commands.clone();
@@ -282,10 +288,17 @@ impl Worker {
     }
 
     /// Opens `url`, or gives `None` when the ticket was replaced meanwhile.
-    fn open(&self, url: &str, ticket: u64) -> Result<Option<MediaSource>> {
+    fn open(&self, url: &str, ticket: u64) -> Result<Option<(MediaSource, Option<LiveSource>)>> {
+        if is_live_window(url) {
+            let Some(live) = windows_live::open(url, || self.replaced(ticket))? else {
+                return Ok(None);
+            };
+            let source = MediaSource::CreateFromMediaStreamSource(&live.source)?;
+            return Ok(Some((source, Some(live))));
+        }
         let uri = Uri::CreateUri(&HSTRING::from(url))?;
         if !is_manifest(url) {
-            return Ok(Some(MediaSource::CreateFromUri(&uri)?));
+            return Ok(Some((MediaSource::CreateFromUri(&uri)?, None)));
         }
         let opening = AdaptiveMediaSource::CreateFromUriAsync(&uri)?;
         let started = Instant::now();
@@ -310,7 +323,8 @@ impl Worker {
                 manifest_status(status)
             )));
         }
-        Ok(Some(MediaSource::CreateFromAdaptiveMediaSource(&opened.MediaSource()?)?))
+        let source = MediaSource::CreateFromAdaptiveMediaSource(&opened.MediaSource()?)?;
+        Ok(Some((source, None)))
     }
 
     /// Takes the current track off the player.
@@ -321,6 +335,7 @@ impl Worker {
             self.player.RemoveMediaFailed(failed)?;
         }
         self.player.SetSource(None::<&IMediaPlaybackSource>)?;
+        self.live = None;
         Ok(())
     }
 
@@ -403,14 +418,20 @@ fn seconds_long(ticks: i64) -> f64 {
     if ticks == i64::MAX { 0.0 } else { ticks as f64 / TICKS_PER_SECOND }
 }
 
-/// Whether the URL is a DASH or HLS manifest, which Windows opens another way than
-/// a plain audio file.
+fn path_of(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
+}
+
+/// Whether the URL is a live window of our own proxy.
+fn is_live_window(url: &str) -> bool {
+    path_of(url).ends_with("/dash")
+}
+
+/// Whether the URL is an HLS or DASH manifest, which Windows opens another way than a
+/// plain audio file.
 fn is_manifest(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or_default();
-    path.ends_with("/dash")
-        || path.ends_with("/hls/master")
-        || path.ends_with(".mpd")
-        || path.ends_with(".m3u8")
+    let path = path_of(url);
+    path.ends_with("/hls/master") || path.ends_with(".mpd") || path.ends_with(".m3u8")
 }
 
 fn manifest_status(status: AdaptiveMediaSourceCreationStatus) -> &'static str {
@@ -439,7 +460,7 @@ fn failure_text(error: MediaPlayerError, code: i32, message: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::staticize::staticize_live_mpd;
     use axum::extract::Path;
@@ -447,6 +468,7 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::get;
     use axum::Router;
+    use windows::Media::Devices::{AudioDeviceRole, MediaDevice};
 
     const SECOND: i64 = TICKS_PER_SECOND as i64;
 
@@ -487,15 +509,16 @@ mod tests {
 
     #[test]
     fn manifests_are_told_from_files() {
+        assert!(is_live_window("http://127.0.0.1:1/dash?id=a"));
         for url in [
-            "http://127.0.0.1:1/dash?id=a",
             "http://127.0.0.1:1/hls/master?id=a",
             "https://example.com/a/index.m3u8",
             "https://example.com/a.mpd#t=1",
         ] {
-            assert!(is_manifest(url), "{url}");
+            assert!(is_manifest(url) && !is_live_window(url), "{url}");
         }
-        assert!(!is_manifest("http://127.0.0.1:1/stream?id=a.mpd"));
+        let file = "http://127.0.0.1:1/stream?id=a.mpd#/dash";
+        assert!(!is_manifest(file) && !is_live_window(file));
     }
 
     /// A live manifest in YouTube's shape: a segment list, every segment with a
@@ -512,9 +535,16 @@ mod tests {
 
     async fn file(Path(name): Path<String>) -> impl IntoResponse {
         println!("  asked for {name}");
-        if name == "dash" {
-            let body = staticize_live_mpd(&live_manifest()).unwrap().into_bytes();
-            return (StatusCode::OK, [(header::CONTENT_TYPE, "application/dash+xml")], body);
+        if name == "slow" {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        if name.starts_with("dash") {
+            let mut body = staticize_live_mpd(&live_manifest()).unwrap();
+            if name == "dash-with-a-hole" {
+                body = body.replace("tone-4", "gone");
+            }
+            let kind = [(header::CONTENT_TYPE, "application/dash+xml")];
+            return (StatusCode::OK, kind, body.into_bytes());
         }
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(&name);
         match std::fs::read(path) {
@@ -524,12 +554,22 @@ mod tests {
     }
 
     /// Serves the test files and gives the address.
-    async fn serve() -> String {
+    pub(in crate::backend) async fn serve() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = Router::new().route("/:name", get(file));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{address}")
+    }
+
+    /// Nothing plays without a sound device, and CI machines have none.
+    fn has_sound_device(test: &str) -> bool {
+        let device = MediaDevice::GetDefaultAudioRenderId(AudioDeviceRole::Default);
+        let found = device.is_ok_and(|id| !id.is_empty());
+        if !found {
+            println!("NOT TESTED: {test} (this machine has no sound device)");
+        }
+        found
     }
 
     /// Plays `url` to its end and gives the last position and length.
@@ -558,6 +598,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn plays_a_file_to_its_end() {
+        if !has_sound_device("plays_a_file_to_its_end") {
+            return;
+        }
         let (position, length) = play_to_the_end(&format!("{}/tone.m4a", serve().await)).await;
         assert!((2.5..3.5).contains(&length), "length {length}");
         assert!(position > 2.0, "position {position}");
@@ -565,6 +608,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn plays_a_live_manifest() {
+        if !has_sound_device("plays_a_live_manifest") {
+            return;
+        }
         let (position, _) = play_to_the_end(&format!("{}/dash", serve().await)).await;
         assert!(position > 4.0, "position {position}");
     }

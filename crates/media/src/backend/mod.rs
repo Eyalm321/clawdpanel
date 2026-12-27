@@ -12,8 +12,8 @@ mod linux;
 mod stub;
 #[cfg(windows)]
 mod windows;
-#[cfg(all(test, windows))]
-mod windows_shapes;
+#[cfg(windows)]
+mod windows_live;
 
 #[cfg(target_os = "linux")]
 pub use linux::new_player;
