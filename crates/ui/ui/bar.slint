@@ -448,6 +448,10 @@ component LabelVal inherits SegBox {
 
 export component BarWindow inherits Window {
     title: "ClawdPanel";
+    // Slint applies both again on every update, so a value set only from Rust
+    // is lost: on Windows the title bar comes back.
+    no-frame: true;
+    always-on-top: true;
     background: Theme.bg;
     preferred-width: 1920px;
     preferred-height: 28px;
