@@ -15,6 +15,7 @@
 // A release build is a windowed app: without this Windows opens a console with it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod accounts;
 #[cfg(windows)]
 mod dock_windows;
 mod radio;
@@ -281,6 +282,15 @@ fn wire_interactions(w: &clawdpanel_ui::BarWindow, ui: &Rc<UiState>, reveal_slot
         let ui = ui.clone();
         backend.on_set_active_account(move |idx| {
             settings::set_active_account(&ui, idx);
+        });
+    }
+
+    {
+        let weak = w.as_weak();
+        backend.on_refit_accounts(move || {
+            if let Some(bar) = weak.upgrade() {
+                accounts::refit(&bar);
+            }
         });
     }
 
@@ -754,6 +764,36 @@ fn spawn_bar_engine(
                 }
             });
 
+            // Row of all accounts: files only, so it never waits on the network
+            // and a switched or edited account shows at once.
+            let accounts_weak = weak.clone();
+            let shared_accounts = shared.clone();
+            let accounts = tokio::spawn(async move {
+                let mut logins = clawdpanel_claude_core::Logins::default();
+                let mut tick =
+                    tokio::time::interval(std::time::Duration::from_secs(REFRESH_SECONDS));
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = shared_accounts.accounts_changed.notified() => {}
+                    }
+                    let (folders, active) = shared_accounts.accounts.lock().unwrap().clone();
+                    let ids = logins.of(folders.iter().map(|f| f.path.as_path()));
+                    let rows = clawdpanel_claude_core::read_accounts(
+                        &folders,
+                        &ids,
+                        active,
+                        std::time::SystemTime::now().into(),
+                    );
+                    let w = accounts_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w.upgrade() {
+                            accounts::show(&ui, rows);
+                        }
+                    });
+                }
+            });
+
             // Status path: cheap 500ms session-freshness check; push only on
             // change (mirrors Go's watchClaudeStatus change-gate).
             let status_weak = weak.clone();
@@ -777,7 +817,7 @@ fn spawn_bar_engine(
                 }
             });
 
-            let _ = tokio::join!(data, status);
+            let _ = tokio::join!(data, accounts, status);
         });
     });
 }

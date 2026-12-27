@@ -45,8 +45,44 @@ export struct ClaudeBarData {
     primary-model: string,
 }
 
+// One usage window of an account in the row of all accounts.
+export struct UsageCell {
+    shown: bool,                 // the segment is switched on
+    known: bool,                 // false: no data, or the window has ended
+    value: string,               // "24%" | "---"
+    reset: string,               // "3D 4H", "" when not drawn
+    percent: float,
+    warn-medium: bool,
+    warn-high: bool,
+    fill: string,
+    empty: string,
+}
+
+// One login in the row of all accounts.
+export struct AccountRow {
+    name: string,
+    badge: string,               // "×2" for two folders on one login
+    active: bool,
+    old: bool,                   // the numbers are pale
+    age: string,                 // "9H OLD", "" when not drawn
+    select: int,                 // folder a click switches to
+    weekly: UsageCell,
+    hourly: UsageCell,
+}
+
 export global ClaudeBar {
     in property <ClaudeBarData> data;
+
+    // The row of all accounts, on with two or more logins. Rust picks what of it
+    // is drawn for `accounts-room`, the space it has with a full radio title.
+    in property <bool> all-accounts: false;
+    in property <[AccountRow]> accounts;
+    in property <int> accounts-hidden: 0;
+    in property <bool> accounts-meters: true;
+    in property <bool> accounts-model: true;
+    in property <bool> wide-radio: true;
+    in-out property <length> accounts-room: 0px;
+
     // BUSY / IDLE / OFFLINE, pushed on the 500ms status path.
     in property <string> status: "IDLE";
 
@@ -90,6 +126,8 @@ export global Backend {
 
     // Tray menu actions.
     callback set-active-account(int);
+    // `ClaudeBar.accounts-room` changed.
+    callback refit-accounts();
     callback set-monitor(int);
     callback toggle-startup();
     callback open-settings();
@@ -248,9 +286,10 @@ component RadioCluster inherits Rectangle {
             }
         }
 
-        // Title / scrubber viewport (fixed 168px, sized to the scrubber).
+        // Title / scrubber viewport (sized to the scrubber; halved when the row of
+        // all accounts needs the room).
         Rectangle {
-            width: 168px;
+            width: ClaudeBar.wide-radio ? 168px : 84px;
             clip: true;
 
             // ── marquee / idle title ──
@@ -446,6 +485,96 @@ component LabelVal inherits SegBox {
     }
 }
 
+// "W 24% ▒▒······· 3D 4H": one window of an account in the row.
+component AccountCell inherits Rectangle {
+    in property <string> label;
+    in property <UsageCell> cell;
+    height: 100%;
+    width: layout.preferred-width;
+
+    property <color> tint:
+        !root.cell.known ? Theme.muted :
+        root.cell.warn-high ? Theme.red :
+        root.cell.warn-medium ? #eab308 :
+        Theme.clay;
+
+    // The gaps are also in `clawdpanel_ui::accounts::width`.
+    layout := HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        Glyph { text: root.label; color: Theme.lbl; }
+        Glyph { text: root.cell.value; color: root.tint; }
+        if ClaudeBar.accounts-meters && !Theme.outlined-progress : HorizontalLayout {
+            spacing: 0;
+            Glyph { text: root.cell.fill; color: root.tint; letter-spacing: -0.11px; }
+            Glyph { text: root.cell.empty; color: Theme.prog-empty; letter-spacing: -0.11px; }
+        }
+        if ClaudeBar.accounts-meters && Theme.outlined-progress : VerticalLayout {
+            alignment: center;
+            OutlinedProgress {
+                width: 57px;
+                pct: root.cell.percent;
+                tint: root.tint;
+            }
+        }
+        if root.cell.reset != "" : Glyph {
+            text: root.cell.reset;
+            color: Theme.crt ? Theme.lbl : Theme.muted;
+        }
+    }
+}
+
+// One login in the row of all accounts; a click switches to it.
+component AccountSeg inherits Rectangle {
+    in property <AccountRow> account;
+    height: 100%;
+    width: layout.preferred-width;
+    background: root.account.active ? Theme.clay.with-alpha(0.16) :
+        ta.has-hover ? Theme.clay.with-alpha(0.08) : transparent;
+
+    if root.account.active : Rectangle {
+        y: parent.height - self.height;
+        height: 2px;
+        background: Theme.clay;
+    }
+    layout := HorizontalLayout {
+        padding-left: 5px;
+        padding-right: 5px;
+        spacing: 7px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            Glyph { text: root.account.name; color: Theme.clay; }
+            if root.account.badge != "" : Glyph {
+                text: root.account.badge;
+                color: Theme.sub;
+                font-size: 10px;
+            }
+        }
+        if root.account.weekly.shown : AccountCell {
+            label: "W";
+            cell: root.account.weekly;
+            opacity: root.account.old ? 0.5 : 1.0;
+        }
+        if root.account.hourly.shown : AccountCell {
+            label: "5H";
+            cell: root.account.hourly;
+            opacity: root.account.old ? 0.5 : 1.0;
+        }
+        if root.account.age != "" : Glyph {
+            text: root.account.age;
+            color: Theme.lbl;
+            font-size: 9px;
+            font-weight: 400;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { Backend.set-active-account(root.account.select); }
+    }
+}
+
 export component BarWindow inherits Window {
     title: "ClawdPanel";
     // Slint applies both again on every update, so a value set only from Rust
@@ -518,8 +647,50 @@ export component BarWindow inherits Window {
         }
         Sep {}
 
+        // ── All accounts, one after another ── takes the room the controls leave.
+        if ClaudeBar.all-accounts : Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            clip: true;
+            function tell-room() {
+                ClaudeBar.accounts-room = self.width
+                    - (ClaudeBar.show-radio && !ClaudeBar.wide-radio ? 84px : 0px);
+                Backend.refit-accounts();
+            }
+            init => { self.tell-room(); }
+            changed width => { self.tell-room(); }
+
+            HorizontalLayout {
+                x: 0;
+                width: self.preferred-width;
+                height: 100%;
+                spacing: 0;
+                alignment: start;
+                for row[i] in ClaudeBar.accounts : HorizontalLayout {
+                    if i > 0 : Sep {}
+                    AccountSeg { account: row; }
+                }
+                if ClaudeBar.accounts-hidden > 0 : Sep {}
+                if ClaudeBar.accounts-hidden > 0 : SegBox {
+                    Glyph { text: "+" + ClaudeBar.accounts-hidden; color: Theme.sub; }
+                }
+                if ClaudeBar.accounts-model : Sep {}
+                if ClaudeBar.accounts-model : SegBox {
+                    Glyph {
+                        text: ClaudeBar.data.primary-model == "" ? "---" : ClaudeBar.data.primary-model;
+                        color: Theme.clay;
+                    }
+                }
+                if ClaudeBar.accounts-model : Sep {}
+                if ClaudeBar.accounts-model : SegBox {
+                    Glyph { text: root.status-text(); color: Theme.status-active; }
+                }
+            }
+        }
+
         // ── Account: ◀ NAME [PLAN] ▶ ── (arrows hidden < 2 accounts)
-        SegBox {
+        if !ClaudeBar.all-accounts : SegBox {
             if ClaudeBar.accounts-count >= 2 : Arrow {
                 glyph: "◀";
                 clicked => { Backend.cycle-account(-1); }
@@ -545,10 +716,10 @@ export component BarWindow inherits Window {
                 clicked => { Backend.cycle-account(1); }
             }
         }
-        if ClaudeBar.sep-visible[0] : Sep {}
+        if !ClaudeBar.all-accounts && ClaudeBar.sep-visible[0] : Sep {}
 
         // ── Weekly / Msgs ──
-        if ClaudeBar.show-weekly : UsageSeg {
+        if !ClaudeBar.all-accounts && ClaudeBar.show-weekly : UsageSeg {
             label: ClaudeBar.data.period-label;
             value: ClaudeBar.data.period-value;
             fill: ClaudeBar.data.weekly-fill;
@@ -559,17 +730,17 @@ export component BarWindow inherits Window {
             warn-high: ClaudeBar.data.period-warn-high;
             show-caret: true;
         }
-        if ClaudeBar.sep-visible[1] : Sep {}
+        if !ClaudeBar.all-accounts && ClaudeBar.sep-visible[1] : Sep {}
 
         // ── Weekly reset countdown ──
-        if ClaudeBar.show-weekly : LabelVal {
+        if !ClaudeBar.all-accounts && ClaudeBar.show-weekly : LabelVal {
             label: "RESET";
             value: ClaudeBar.data.reset-in == "" ? "---" : ClaudeBar.data.reset-in;
         }
-        if ClaudeBar.sep-visible[2] : Sep {}
+        if !ClaudeBar.all-accounts && ClaudeBar.sep-visible[2] : Sep {}
 
         // ── 5-hour rolling usage ──
-        if ClaudeBar.data.show-hourly && ClaudeBar.feature-hourly : UsageSeg {
+        if !ClaudeBar.all-accounts && ClaudeBar.data.show-hourly && ClaudeBar.feature-hourly : UsageSeg {
             label: "5H";
             value: ClaudeBar.data.hourly-value;
             fill: ClaudeBar.data.hourly-fill;
@@ -579,26 +750,26 @@ export component BarWindow inherits Window {
             warn-medium: ClaudeBar.data.hourly-warn-medium;
             warn-high: ClaudeBar.data.hourly-warn-high;
         }
-        if ClaudeBar.sep-visible[3] : Sep {}
+        if !ClaudeBar.all-accounts && ClaudeBar.sep-visible[3] : Sep {}
 
         // ── 5-hour reset countdown ──
-        if ClaudeBar.data.show-hourly && ClaudeBar.feature-hourly : LabelVal {
+        if !ClaudeBar.all-accounts && ClaudeBar.data.show-hourly && ClaudeBar.feature-hourly : LabelVal {
             label: "RESET";
             value: ClaudeBar.data.hourly-reset-in == "" ? "---" : ClaudeBar.data.hourly-reset-in;
         }
-        if ClaudeBar.sep-visible[4] : Sep {}
+        if !ClaudeBar.all-accounts && ClaudeBar.sep-visible[4] : Sep {}
 
         // ── Primary model ──
-        SegBox {
+        if !ClaudeBar.all-accounts : SegBox {
             Glyph {
                 text: ClaudeBar.data.primary-model == "" ? "---" : ClaudeBar.data.primary-model;
                 color: Theme.clay;
             }
         }
-        if ClaudeBar.sep-visible[5] : Sep {}
+        if !ClaudeBar.all-accounts && ClaudeBar.sep-visible[5] : Sep {}
 
         // ── Session status (idle/busy lavender; offline shown as IDLE) ──
-        SegBox {
+        if !ClaudeBar.all-accounts : SegBox {
             Glyph {
                 text: root.status-text();
                 color: Theme.status-active;
@@ -606,7 +777,7 @@ export component BarWindow inherits Window {
         }
 
         // flex:1 spacer — pushes the right cluster to the edge.
-        Rectangle { horizontal-stretch: 1; }
+        if !ClaudeBar.all-accounts : Rectangle { horizontal-stretch: 1; }
 
         // ── Radio cluster (S7, #54): behavior driven by the RadioBridge global ──
         if ClaudeBar.show-radio : RadioCluster {}

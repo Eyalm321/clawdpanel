@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use clawdpanel_claude_core::config;
+use clawdpanel_claude_core::{config, AccountFolder};
 use clawdpanel_types::{Config, Features};
 use clawdpanel_ui::{
     bar, BarWindow, ClaudeBar, Settings, SettingsAccount, SettingsFeatures, SettingsParseResult,
@@ -36,6 +36,10 @@ pub struct AccountSel {
 /// State shared with the background poll loop (the only cross-thread surface).
 pub struct Shared {
     pub active: Mutex<AccountSel>,
+    /// Every configured folder + the index of the active one, for the row of all
+    /// accounts; `accounts_changed` wakes its reader.
+    pub accounts: Mutex<(Vec<AccountFolder>, usize)>,
+    pub accounts_changed: tokio::sync::Notify,
     pub features: Mutex<Features>,
     /// Last-known data gate for the 5H segment (`hourly_percent >= 0`), so a
     /// feature toggle on the UI thread can recompute separators without waiting
@@ -59,6 +63,7 @@ impl UiState {
     /// active account + feature flags.
     pub fn new(cfg: Config, bar: slint::Weak<BarWindow>, theme_idx: i32) -> Rc<Self> {
         let active = active_account_sel(&cfg);
+        let accounts = account_folders(&cfg);
         let features = cfg.features.clone();
         Rc::new(Self {
             cfg: RefCell::new(cfg),
@@ -67,6 +72,8 @@ impl UiState {
             st_urls: Rc::new(VecModel::default()),
             shared: Arc::new(Shared {
                 active: Mutex::new(active),
+                accounts: Mutex::new(accounts),
+                accounts_changed: tokio::sync::Notify::new(),
                 features: Mutex::new(features),
                 hourly_gate: AtomicBool::new(false),
             }),
@@ -96,6 +103,18 @@ fn active_account_sel(cfg: &Config) -> AccountSel {
     }
 }
 
+/// Every configured folder (an empty path is the default one) + the active index.
+fn account_folders(cfg: &Config) -> (Vec<AccountFolder>, usize) {
+    let folders = cfg.accounts.iter().map(|a| AccountFolder {
+        name: a.name.clone(),
+        path: match a.path.as_str() {
+            "" => clawdpanel_claude_core::default_account_path().unwrap_or_default(),
+            path => PathBuf::from(path),
+        },
+    });
+    (folders.collect(), cfg.active_account.max(0) as usize)
+}
+
 /// Pushes the feature flags onto the bar: per-segment visibility + the recomputed
 /// separator array (so a hidden segment never leaves a doubled/dangling "·").
 pub fn apply_features_to_bar(bar: &BarWindow, f: &Features, hourly_gate: bool) {
@@ -113,6 +132,7 @@ pub fn apply_features_to_bar(bar: &BarWindow, f: &Features, hourly_gate: bool) {
         f.theme,
     );
     g.set_sep_visible(ModelRc::new(VecModel::from(seps)));
+    crate::accounts::refit(bar);
 }
 
 /// Switches the active account (from the bar cycler or the settings cycler):
@@ -138,6 +158,10 @@ pub fn set_active_account(ui: &Rc<UiState>, idx: i32) {
         a.path = PathBuf::from(&acc.path);
         a.name = acc.name.clone();
     }
+    if let Ok(mut a) = ui.shared.accounts.lock() {
+        *a = account_folders(&ui.cfg.borrow());
+    }
+    ui.shared.accounts_changed.notify_one();
 
     if let Some(bar) = ui.bar.upgrade() {
         let g = bar.global::<ClaudeBar>();
