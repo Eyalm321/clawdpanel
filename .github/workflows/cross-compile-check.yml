@@ -60,6 +60,24 @@ jobs:
       - name: Installer status line tests
         run: python build/tests/test_statusline.py
 
+      # NSIS as in release.yml. The installer gets a small stand-in program.
+      - name: Installer folder tests
+        shell: bash
+        env:
+          NSIS_VERSION: '3.13'
+          NSIS_SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
+        run: |
+          curl -sSfL --retry 5 --retry-all-errors -o nsis.zip \
+            "https://downloads.sourceforge.net/project/nsis/NSIS%203/$NSIS_VERSION/nsis-$NSIS_VERSION.zip"
+          echo "$NSIS_SHA256  nsis.zip" | sha256sum --check --strict
+          7z x -bso0 -bsp0 -o"$RUNNER_TEMP" nsis.zip
+          rm nsis.zip
+          mkdir -p bin
+          "$(cygpath -u "$RUNNER_TEMP")/nsis-$NSIS_VERSION/makensis.exe" -V2 \
+            -DARG_WAILS_AMD64_BINARY="$(cygpath -w "$SYSTEMROOT/System32/where.exe")" \
+            build/windows/installer/project.nsi
+          python build/tests/test_installer.py bin/clawdpanel-amd64-installer.exe
+
       - name: Setup Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
 

@@ -77,6 +77,17 @@ ShowInstDetails show # This will always show the installation details.
 
 Function .onInit
    !insertmacro wails.checkArchitecture
+
+   # An update goes to the folder of the installed version, unless /D= names one.
+   # Not by InstallDirRegKey: that reads the 32-bit registry view, and the
+   # uninstall key is in the 64-bit one.
+   ${If} $INSTDIR == "$PROGRAMFILES64\${INFO_COMPANYNAME}"
+      ReadRegStr $0 HKLM64 "${UNINST_KEY}" "DisplayIcon" # The program's full path.
+      ${If} $0 != ""
+      ${AndIf} ${FileExists} "$0"
+         ${GetParent} "$0" $INSTDIR
+      ${EndIf}
+   ${EndIf}
 FunctionEnd
 
 Section
