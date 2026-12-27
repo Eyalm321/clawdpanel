@@ -4,8 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-clawdpanel-types.workspace = true
-
 # Auto-updater (S9): GitHub releases/latest check + streamed installer download.
 # rustls-tls matches claude-core/media; JSON is parsed via serde_json over the
 # response bytes (no reqwest "json" feature), mirroring claude-core's fetch.

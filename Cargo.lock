@@ -1029,7 +1029,6 @@ dependencies = [
 name = "clawdpanel-platform-shell"
 version = "0.0.0"
 dependencies = [
- "clawdpanel-types",
  "gtk",
  "image",
  "libc",
@@ -1057,7 +1056,6 @@ dependencies = [
 name = "clawdpanel-ui"
 version = "0.0.0"
 dependencies = [
- "clawdpanel-types",
  "slint",
  "slint-build",
 ]
