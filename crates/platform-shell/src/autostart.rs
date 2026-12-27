@@ -1,11 +1,11 @@
 //! Autostart (start-on-login) per OS.
 //!
-//! S5 (#52): Linux only — create/remove the freedesktop autostart entry
+//! Linux: create/remove the freedesktop autostart entry
 //! `$XDG_CONFIG_HOME/autostart/clawdpanel.desktop` (or `~/.config/...` when
 //! `XDG_CONFIG_HOME` is unset), a verbatim port of `internal/config/
-//! startup_linux.go` (same path, same keys). Windows (HKCU `…\Run` value
-//! `ClawdPanel`) and macOS (`~/Library/LaunchAgents/com.clawdpanel.app.plist` +
-//! `launchctl load -w`) are stubbed for the parity slices (S10 / S11).
+//! startup_linux.go` (same path, same keys). Windows: the value `ClawdPanel`
+//! under HKCU `…\Run`, as in the Go version. macOS (`~/Library/LaunchAgents/
+//! com.clawdpanel.app.plist` + `launchctl load -w`) is a stub (S11).
 
 use std::io;
 use std::path::Path;
@@ -100,12 +100,133 @@ Terminal=false\n"
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+    };
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "ClawdPanel";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    /// Writes (enable) or removes (disable) the value under `key` in HKCU. Split
+    /// out of [`set_start_on_login`] so tests stay away from the real Run key.
+    fn apply(key: &str, enabled: bool, exe_path: &Path) -> io::Result<()> {
+        let (key, name) = (wide(key), wide(VALUE_NAME));
+        let status = if enabled {
+            // Quoted, or Windows could take the path up to a space as the program.
+            let quote = u16::from(b'"');
+            let command: Vec<u16> = std::iter::once(quote)
+                .chain(exe_path.as_os_str().encode_wide())
+                .chain([quote, 0])
+                .collect();
+            unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    REG_SZ,
+                    command.as_ptr().cast(),
+                    std::mem::size_of_val(command.as_slice()) as u32,
+                )
+            }
+        } else {
+            match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) } {
+                ERROR_FILE_NOT_FOUND => ERROR_SUCCESS,
+                status => status,
+            }
+        };
+        if status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+
+    /// Whether the value is there, whatever program it names.
+    fn is_set(key: &str) -> bool {
+        let (key, name) = (wide(key), wide(VALUE_NAME));
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        status == ERROR_SUCCESS
+    }
+
+    pub(super) fn set_start_on_login(enabled: bool, exe_path: &Path) -> io::Result<()> {
+        apply(RUN_KEY, enabled, exe_path)
+    }
+
+    pub(super) fn is_start_on_login() -> bool {
+        is_set(RUN_KEY)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Registry::RegDeleteKeyW;
+
+        fn read(key: &str) -> String {
+            let (key, name) = (wide(key), wide(VALUE_NAME));
+            let mut buf = [0u16; 256];
+            let mut bytes = std::mem::size_of_val(&buf) as u32;
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            };
+            assert_eq!(status, ERROR_SUCCESS);
+            // The size counts the closing zero.
+            String::from_utf16(&buf[..bytes as usize / 2 - 1]).unwrap()
+        }
+
+        #[test]
+        fn enable_writes_the_quoted_path_then_disable_removes_it() {
+            let key = format!(r"Software\ClawdPanel-test-{}", std::process::id());
+            assert!(!is_set(&key));
+
+            let exe = Path::new(r"C:\Program Files\Clawd Pänel\clawdpanel.exe");
+            apply(&key, true, exe).unwrap();
+            assert!(is_set(&key));
+            assert_eq!(read(&key), r#""C:\Program Files\Clawd Pänel\clawdpanel.exe""#);
+
+            apply(&key, false, exe).unwrap();
+            assert!(!is_set(&key));
+            apply(&key, false, exe).unwrap();
+
+            unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(&key).as_ptr()) };
+            apply(&key, false, exe).expect("no key at all is fine too");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     use super::*;
 
-    // S10 fills Windows (HKCU `…\Run` value `ClawdPanel`); S11 fills macOS
-    // (`~/Library/LaunchAgents/com.clawdpanel.app.plist` + `launchctl load -w`).
+    // S11 fills macOS (`~/Library/LaunchAgents/com.clawdpanel.app.plist` +
+    // `launchctl load -w`).
     pub(super) fn set_start_on_login(_enabled: bool, _exe_path: &Path) -> io::Result<()> {
         Ok(())
     }
