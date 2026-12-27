@@ -45,6 +45,14 @@ export global Settings {
     in-out property <string> acc-form-path;
     in-out property <string> acc-error;
 
+    // ── Usage capture of the shown account, and the change that waits for a second click ──
+    in property <string> capture-status;
+    in property <string> capture-action;        // label of the button; "" = none
+    in property <bool> capture-open;
+    in property <string> capture-file;
+    in property <string> capture-change;
+    in property <string> capture-note;
+
     // ── Stations panel: cycler selection + form (name + dynamic URL rows) ──
     in-out property <int> st-sel;
     in-out property <bool> st-form-open;
@@ -63,6 +71,9 @@ export global Settings {
     callback account-delete();
     callback account-save();
     callback account-cancel();
+    callback capture-show();
+    callback capture-write();
+    callback capture-cancel();
 
     callback station-select(int);
     callback station-add();
@@ -255,6 +266,7 @@ export component SettingsWindow inherits Window {
                                     Glyph {
                                         text: Settings.accounts[Settings.acc-sel].name
                                             + " (" + Settings.accounts[Settings.acc-sel].path + ")";
+                                        width: min(self.preferred-width, parent.width);
                                         color: Theme.clay;
                                         overflow: elide;
                                     }
@@ -270,6 +282,49 @@ export component SettingsWindow inherits Window {
                                 EditorButton { label: "EDIT"; clicked => { Settings.account-edit(); } }
                                 EditorButton { label: "ADD"; clicked => { Settings.account-add(); } }
                                 EditorButton { label: "DELETE"; clicked => { Settings.account-delete(); } }
+                            }
+                            Row {
+                                label: "USAGE";
+                                Glyph {
+                                    text: Settings.capture-status;
+                                    color: Theme.text;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                if Settings.capture-action != "" && !Settings.capture-open : EditorButton {
+                                    horizontal-stretch: 0;
+                                    label: Settings.capture-action;
+                                    clicked => { Settings.capture-show(); }
+                                }
+                            }
+                            if Settings.capture-open : VerticalLayout {
+                                spacing: 10px;
+                                Glyph {
+                                    text: Settings.capture-file;
+                                    color: Theme.clay;
+                                    font-size: 10px;
+                                    wrap: char-wrap;
+                                }
+                                Glyph {
+                                    text: Settings.capture-change;
+                                    color: Theme.text;
+                                    font-size: 10px;
+                                    font-weight: 400;
+                                    wrap: char-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    EditorButton { label: "WRITE THIS CHANGE"; accent: true; clicked => { Settings.capture-write(); } }
+                                    EditorButton { label: "CANCEL"; clicked => { Settings.capture-cancel(); } }
+                                }
+                            }
+                            if Settings.capture-note != "" : Glyph {
+                                text: Settings.capture-note;
+                                color: Theme.muted;
+                                font-size: 10px;
+                                font-weight: 400;
+                                wrap: word-wrap;
                             }
                         }
                         // edit/add form
@@ -323,6 +378,7 @@ export component SettingsWindow inherits Window {
                                             ? "(none — click ADD)"
                                             : Settings.stations[Settings.st-sel].name
                                                 + " (" + Settings.stations[Settings.st-sel].items.length + " items)";
+                                        width: min(self.preferred-width, parent.width);
                                         color: Theme.clay;
                                         overflow: elide;
                                     }

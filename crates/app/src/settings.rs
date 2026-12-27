@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use clawdpanel_claude_core::capture::{self, Capture, Change};
 use clawdpanel_claude_core::{config, AccountFolder, ApiUsage};
 use clawdpanel_types::{Config, Features};
 use clawdpanel_ui::{
@@ -57,6 +58,8 @@ pub struct UiState {
     pub settings: RefCell<Option<SettingsWindow>>,
     /// Backing model for the station-edit form's dynamic URL rows.
     st_urls: Rc<VecModel<SharedString>>,
+    /// The change to a Claude settings file that the user sees and may write.
+    capture: RefCell<Option<Change>>,
     pub shared: Arc<Shared>,
     pub theme_idx: Cell<i32>,
 }
@@ -73,6 +76,7 @@ impl UiState {
             bar,
             settings: RefCell::new(None),
             st_urls: Rc::new(VecModel::default()),
+            capture: RefCell::new(None),
             shared: Arc::new(Shared {
                 active: Mutex::new(active),
                 accounts: Mutex::new(accounts),
@@ -176,7 +180,51 @@ pub fn set_active_account(ui: &Rc<UiState>, idx: i32) {
         let idx = ui.cfg.borrow().active_account;
         s.set_active_account(idx);
         s.set_acc_sel(idx);
+        show_capture(ui, sw);
     }
+}
+
+/// Folder of the account the settings window shows.
+fn shown_folder(ui: &UiState, sw: &SettingsWindow) -> PathBuf {
+    let sel = sw.global::<Settings>().get_acc_sel().max(0) as usize;
+    account_path(ui.cfg.borrow().accounts.get(sel).map_or("", |a| &a.path))
+}
+
+/// Shows whether usage capture is on for the shown account. A change that was open
+/// belonged to what was there before and goes.
+fn show_capture(ui: &UiState, sw: &SettingsWindow) {
+    *ui.capture.borrow_mut() = None;
+    let state = capture::status(&shown_folder(ui, sw));
+    let (status, action, note) = capture_texts(&state);
+    let s = sw.global::<Settings>();
+    s.set_capture_open(false);
+    s.set_capture_status(status.into());
+    s.set_capture_action(action.into());
+    s.set_capture_note(note.into());
+}
+
+/// State, label of the button and note for the USAGE row.
+fn capture_texts(status: &Result<Capture, String>) -> (&'static str, &'static str, &str) {
+    match status {
+        Ok(Capture::On) => ("CAPTURE ON", "TURN OFF…", ""),
+        Ok(Capture::Off) => ("CAPTURE OFF", "TURN ON…", ""),
+        Ok(Capture::Own) => (
+            "OWN STATUS LINE",
+            "",
+            "This account has a status line of its own, which stays as it is. The README says how it can save the usage too.",
+        ),
+        Err(e) => ("NOT KNOWN", "", e),
+    }
+}
+
+/// The entry that goes and the one that comes, marked line by line.
+fn change_text(change: &Change) -> String {
+    let lines = |mark: &'static str, entry: &Option<String>| {
+        let entry = entry.clone().unwrap_or_default();
+        entry.lines().map(|line| format!("{mark} {line}\n")).collect::<String>()
+    };
+    let text = lines("-", &change.removed) + &lines("+", &change.added);
+    text.trim_end().to_string()
 }
 
 /// Opens (creating on first use) the settings window, refreshing its data and
@@ -278,6 +326,7 @@ fn populate(ui: &Rc<UiState>, sw: &SettingsWindow) {
     s.set_acc_error("".into());
     s.set_st_form_open(false);
     s.set_st_error("".into());
+    show_capture(ui, sw);
 }
 
 fn clamp_idx(idx: i32, len: usize) -> i32 {
@@ -429,6 +478,52 @@ fn build_window(ui: &Rc<UiState>) -> Result<SettingsWindow, slint::PlatformError
                 let s = sw.global::<Settings>();
                 s.set_acc_form_open(false);
                 s.set_acc_error("".into());
+            }
+        });
+    }
+
+    // ── Usage capture: the first click shows the change, the second one writes it ──
+    {
+        let ui = ui.clone();
+        let weak = weak.clone();
+        s.on_capture_show(move || {
+            let Some(sw) = weak.upgrade() else { return };
+            let s = sw.global::<Settings>();
+            let folder = shown_folder(&ui, &sw);
+            let on = capture::status(&folder) != Ok(Capture::On);
+            match capture::plan(&folder, on) {
+                Ok(change) => {
+                    s.set_capture_file(change.file.display().to_string().into());
+                    s.set_capture_change(change_text(&change).into());
+                    s.set_capture_note("Nothing is written yet. The rest of the file stays as it is, and a copy of it is kept beside it.".into());
+                    s.set_capture_open(true);
+                    *ui.capture.borrow_mut() = Some(change);
+                }
+                Err(e) => s.set_capture_note(e.into()),
+            }
+        });
+    }
+    {
+        let ui = ui.clone();
+        let weak = weak.clone();
+        s.on_capture_write(move || {
+            let Some(sw) = weak.upgrade() else { return };
+            let Some(change) = ui.capture.borrow_mut().take() else { return };
+            let note = match change.write() {
+                Ok(Some(copy)) => format!("Written. The old file is kept as {}", copy.display()),
+                Ok(None) => "Written.".to_string(),
+                Err(e) => e,
+            };
+            show_capture(&ui, &sw);
+            sw.global::<Settings>().set_capture_note(note.into());
+        });
+    }
+    {
+        let ui = ui.clone();
+        let weak = weak.clone();
+        s.on_capture_cancel(move || {
+            if let Some(sw) = weak.upgrade() {
+                show_capture(&ui, &sw);
             }
         });
     }
@@ -657,6 +752,22 @@ fn refresh_account_count(ui: &Rc<UiState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_is_shown_line_by_line_with_its_button() {
+        let folder = std::env::temp_dir().join(format!("clawdpanel-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let on = capture::plan(&folder, true).unwrap();
+        let off = capture_texts(&capture::status(&folder)).1;
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(off, "TURN ON…");
+        let text = change_text(&on);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!((lines[0], lines[lines.len() - 1]), ("+ \"statusLine\": {", "+   }"));
+        assert!(lines.iter().all(|line| line.starts_with("+ ")), "{text}");
+        assert_eq!(capture_texts(&Ok(Capture::Own)).1, "");
+        assert_eq!(capture_texts(&Err("why".into())), ("NOT KNOWN", "", "why"));
+    }
 
     #[test]
     fn an_empty_account_path_is_the_default_folder_everywhere() {

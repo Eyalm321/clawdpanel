@@ -36,9 +36,13 @@ path = os.path.realpath(sys.argv[1])
 STATUSLINE_CMD = (
     "node -e \"const fs=require('fs');const p=require('path');const os=require('os');"
     "const d=fs.readFileSync(0,'utf-8');if(d){const parsed=JSON.parse(d);"
-    "fs.writeFileSync(p.join(os.homedir(),'.claude','rate_limits.json'),"
+    "fs.writeFileSync(p.join(process.env.CLAUDE_CONFIG_DIR||p.join(os.homedir(),'.claude'),'rate_limits.json'),"
     "JSON.stringify({...parsed,captured_at:Date.now()}))}\""
 )
+# The command up to 2.2.13, which always saves to the default folder.
+OLD_CMD = STATUSLINE_CMD.replace(
+    "process.env.CLAUDE_CONFIG_DIR||p.join(os.homedir(),'.claude')", "os.homedir(),'.claude'")
+OURS = (STATUSLINE_CMD, OLD_CMD)
 
 os.makedirs(os.path.dirname(path), exist_ok=True)
 
@@ -60,12 +64,12 @@ before = dict(settings)
 status_line = settings.get("statusLine")
 if status_line is None:
     settings["statusLine"] = {"type": "command", "command": STATUSLINE_CMD}
-elif not (isinstance(status_line, dict) and status_line.get("command") == STATUSLINE_CMD):
+elif not (isinstance(status_line, dict) and status_line.get("command") in OURS):
     print(f"ClawdPanel: {path} has a status line of your own; it is left as it is.")
     print("  To capture usage with it, see 'How live usage capture works' in the README.")
 
 # Old versions wrote the command under this key, which Claude Code never read.
-if settings.get("statuslineCommand") == STATUSLINE_CMD:
+if settings.get("statuslineCommand") in OURS:
     del settings["statuslineCommand"]
 
 if settings == before:

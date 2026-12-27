@@ -5,6 +5,7 @@
 
 pub mod accounts;
 pub mod api;
+pub mod capture;
 pub mod compute;
 pub mod config;
 pub mod fetch;

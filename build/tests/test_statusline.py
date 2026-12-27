@@ -82,6 +82,14 @@ class Steps:
             cls.own_line = json.loads(after)["statusLine"]
         return cls.own_line
 
+    def old(self):
+        """The one that 2.2.13 and older set."""
+        ours = self.ours()
+        command = ours["command"].replace(
+            "process.env.CLAUDE_CONFIG_DIR||p.join(os.homedir(),'.claude')", "os.homedir(),'.claude'")
+        self.assertNotEqual(command, ours["command"])
+        return {**ours, "command": command}
+
     def assert_unchanged(self, mode, settings):
         before = settings if isinstance(settings, bytes) else json.dumps(settings).encode()
         after, output = self.step(mode, before)
@@ -96,6 +104,8 @@ class Steps:
                            check=True, stdout=subprocess.DEVNULL)
             with open(settings, encoding="utf-8") as f:
                 self.assertEqual(self.ours(), json.load(f)["statusLine"])
+        with open(os.path.join(os.path.dirname(BUILD), "README.md"), encoding="utf-8") as f:
+            self.assertIn(json.dumps(self.ours()["command"]), f.read())
 
     def test_install_adds_ours_where_there_is_none(self):
         ours = self.ours()
@@ -111,12 +121,15 @@ class Steps:
             self.assertIn("status line of your own", output)
 
     def test_install_again_changes_nothing(self):
-        self.assert_unchanged("install", {**OTHER_KEYS, "statusLine": self.ours()})
+        for ours in (self.ours(), self.old()):
+            output = self.assert_unchanged("install", {**OTHER_KEYS, "statusLine": ours})
+            self.assertNotIn("your own", output)
 
     def test_uninstall_removes_ours(self):
-        before = json.dumps({**OTHER_KEYS, "statusLine": self.ours()}, ensure_ascii=False).encode()
-        after, _ = self.step("uninstall", before)
-        self.assertEqual(json.loads(after), OTHER_KEYS)
+        for ours in (self.ours(), self.old()):
+            before = json.dumps({**OTHER_KEYS, "statusLine": ours}, ensure_ascii=False).encode()
+            after, _ = self.step("uninstall", before)
+            self.assertEqual(json.loads(after), OTHER_KEYS)
 
     def test_uninstall_leaves_the_users_own(self):
         for own in (FOREIGN, FOREIGN_CAPTURE):
@@ -128,7 +141,7 @@ class Steps:
 
     def test_the_old_key_goes_only_when_it_is_ours(self):
         ours = self.ours()
-        old = json.dumps({**OTHER_KEYS, "statuslineCommand": ours["command"]}).encode()
+        old = json.dumps({**OTHER_KEYS, "statuslineCommand": self.old()["command"]}).encode()
         after, _ = self.step("install", old)
         self.assertEqual(json.loads(after), {**OTHER_KEYS, "statusLine": ours})
         after, _ = self.step("uninstall", old)
@@ -202,6 +215,30 @@ class LinkedSettings(unittest.TestCase):
                     with open(target, encoding="utf-8") as f:
                         self.assertEqual(json.load(f), expected)
                     self.assertEqual(os.listdir(os.path.dirname(target)), ["claude.json"])
+
+
+@unittest.skipUnless(shutil.which("node"), "no node here")
+class Command(unittest.TestCase):
+    """Runs the command itself, as Claude Code does through a shell."""
+
+    def test_it_saves_to_the_folder_of_the_session(self):
+        for other in (False, True):
+            with self.subTest(other=other), tempfile.TemporaryDirectory() as home:
+                default, work = os.path.join(home, ".claude"), os.path.join(home, "work folder")
+                os.mkdir(default)
+                os.mkdir(work)
+                env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+                env.update(HOME=home, USERPROFILE=home)
+                if other:
+                    env["CLAUDE_CONFIG_DIR"] = work
+                subprocess.run(Linux().ours()["command"], shell=True, env=env, check=True,
+                               input='{"model": {"id": "x"}}', text=True)
+                used, unused = (work, default) if other else (default, work)
+                self.assertEqual((os.listdir(used), os.listdir(unused)), (["rate_limits.json"], []))
+                with open(os.path.join(used, "rate_limits.json")) as f:
+                    saved = json.load(f)
+                self.assertEqual(saved["model"], {"id": "x"})
+                self.assertGreater(saved["captured_at"], 0)
 
 
 @unittest.skipUnless(POWERSHELL, "no PowerShell here")
