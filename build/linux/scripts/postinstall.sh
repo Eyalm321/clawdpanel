@@ -41,7 +41,7 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 settings = {}
 if os.path.exists(path):
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = f.read().strip()
             settings = json.loads(data) if data else {}
         if not isinstance(settings, dict):

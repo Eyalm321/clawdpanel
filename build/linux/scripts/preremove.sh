@@ -45,7 +45,7 @@ if not os.path.exists(path):
     sys.exit(0)
 
 try:
-    with open(path, "r") as f:
+    with open(path, "r", encoding="utf-8") as f:
         data = f.read().strip()
         settings = json.loads(data) if data else {}
     if not isinstance(settings, dict):
