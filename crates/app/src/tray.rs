@@ -51,17 +51,16 @@ pub fn start(
     backend.on_quit(|| {
         let _ = slint::quit_event_loop();
     });
-    backend.on_toggle_startup({
-        let tray = tray.clone();
-        move || {
-            let enabled = !shell::autostart::is_start_on_login();
-            let exe = std::env::current_exe().unwrap_or_default();
-            if let Err(e) = shell::autostart::set_start_on_login(enabled, &exe) {
-                eprintln!("[tray] set start-on-login failed: {e}");
-            }
-            // What the system says now, not what the click asked for.
-            tray.set_startup_checked(shell::autostart::is_start_on_login());
+    // Holds no `Rc` of the tray: this callback lives as long as the bar, which
+    // outlives `stop`.
+    backend.on_toggle_startup(|| {
+        let enabled = !shell::autostart::is_start_on_login();
+        let exe = std::env::current_exe().unwrap_or_default();
+        if let Err(e) = shell::autostart::set_start_on_login(enabled, &exe) {
+            eprintln!("[tray] set start-on-login failed: {e}");
         }
+        // What the system says now, not what the click asked for.
+        with_tray(|tray| tray.set_startup_checked(shell::autostart::is_start_on_login()));
     });
 
     let timer = slint::Timer::default();

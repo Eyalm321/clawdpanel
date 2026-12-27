@@ -110,6 +110,9 @@ Section "uninstall"
     # Undo the statusline configuration before deleting the script.
     nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\configure-statusline.ps1" uninstall'
 
+    # "Start on login" in the tray menu writes this value; it would point to a missing file.
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ClawdPanel"
+
     RMDir /r "$AppData\${PRODUCT_EXECUTABLE}" # Remove the WebView2 DataPath
 
     RMDir /r $INSTDIR
