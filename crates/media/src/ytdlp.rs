@@ -25,9 +25,14 @@ const LAST_LIMIT: Duration = Duration::from_secs(120);
 static SLOTS: Semaphore = Semaphore::const_new(3);
 /// An address is about 1 KB.
 const MAX_OUTPUT: u64 = 64 * 1024;
-/// Sound only, AAC first: both players decode it. `https` leaves out playlists of
-/// segments, which `/stream` cannot serve.
-const FORMAT: &str = "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]";
+/// Sound only. Windows gets AAC. GStreamer gets WebM: it cannot jump to another time in
+/// the MP4 files of YouTube (they are fragmented, and `/stream` pushes them to it).
+/// `https` leaves out playlists of segments, which `/stream` cannot serve.
+const FORMAT: &str = if cfg!(windows) {
+    "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]"
+} else {
+    "bestaudio[ext=webm][protocol=https]/bestaudio[protocol=https]"
+};
 
 /// Asks yt-dlp for the address of the sound of a video. Gives up once `unwanted` says
 /// that nobody waits for the answer.
@@ -194,6 +199,15 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(args[0], "--ignore-config");
         assert_eq!(args[args.len() - 2..], ["--", "https://www.youtube.com/watch?v=-exec-exec-"]);
+    }
+
+    #[test]
+    fn asks_first_for_the_format_whose_timeline_the_player_can_use() {
+        let command = command(Path::new("/x/yt-dlp"), "jNQXAC9IVRw");
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let format = args[args.iter().position(|arg| *arg == "--format").unwrap() + 1];
+        let first = if cfg!(windows) { "bestaudio[ext=m4a]" } else { "bestaudio[ext=webm]" };
+        assert!(format.starts_with(first), "{format}");
     }
 
     #[test]
