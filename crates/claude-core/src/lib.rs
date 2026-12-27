@@ -3,17 +3,21 @@
 //! Claude account's on-disk state, fetch live usage from Anthropic, and compute
 //! the [`BarData`] payload the HUD bar renders.
 
+pub mod accounts;
 pub mod api;
 pub mod compute;
 pub mod config;
 pub mod fetch;
+pub mod login;
 pub mod model;
 pub mod process;
 pub mod reader;
 
+pub use accounts::{read_accounts, AccountFolder, AccountUsage, UsageWindow};
 pub use api::ApiUsage;
 pub use compute::{render_meter, short_model_name, BarData, BAR_CHARS};
 pub use fetch::{default_fetch_fn, parse_usage_response, FetchFn, UsageCache};
+pub use login::{LoginId, Logins};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use once_cell::sync::Lazy;
@@ -106,5 +110,7 @@ pub fn default_account_path() -> Option<std::path::PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude"))
 }
 
+#[cfg(test)]
+mod test_dir;
 #[cfg(test)]
 mod tests;
