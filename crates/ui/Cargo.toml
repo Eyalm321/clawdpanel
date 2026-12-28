@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-clawdpanel-types.workspace = true
 # default-features off + explicit renderers/backend matches the verified
 # frameless-window config (see ~/dev/borderless); `unstable-winit-030` exposes
 # slint::winit_030 so we can flip decorations/always-on-top from Rust.
